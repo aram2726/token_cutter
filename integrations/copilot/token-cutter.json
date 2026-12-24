@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "command": "token-cutter hook copilot -m code-safe",
+        "timeoutSec": 10
+      }
+    ]
+  }
+}

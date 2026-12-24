@@ -1,0 +1,13 @@
+{
+  "name": "token-cutter",
+  "displayName": "Token Cutter",
+  "description": "Automatically trims redundant whitespace and ANSI codes from shell command outputs so LLMs do not burn extra tokens.",
+  "version": "0.1.0",
+  "author": "Aram",
+  "repository": "https://github.com/aram2726/token_cutter",
+  "suggestedPrompts": [
+    "Run tests with compacted output via token-cutter",
+    "Compact whitespace in this file using token-cutter",
+    "Check token savings on my git diff with token-cutter"
+  ]
+}
