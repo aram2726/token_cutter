@@ -145,10 +145,10 @@ def _build_main_parser() -> argparse.ArgumentParser:
             "Subcommands:\n"
             "  token-cutter exec [OPTIONS] -- <command...>\n"
             "      Run a command and compact its stdout/stderr before outputting.\n"
-            "  token-cutter hook <antigravity|claude-code|copilot> [OPTIONS]\n"
+            "  token-cutter hook <antigravity|claude-code|cursor|gemini-cli|copilot> [OPTIONS]\n"
             "      Handle a coding-agent hook JSON payload on stdin.\n"
-            "  token-cutter init <antigravity|claude-code|opencode|copilot|all> [OPTIONS]\n"
-            "      Install automatic plugin/hook configuration for an AI coding agent.\n\n"
+            "  token-cutter init <antigravity|claude-code|cursor|gemini-cli|codex|windsurf|cline|roo-code|opencode|copilot|all> [OPTIONS]\n"
+            "      Install automatic plugin/hook/rules configuration for an AI coding agent.\n\n"
             "Examples:\n"
             "  cat prompt.txt | token-cutter --stats\n"
             "  token-cutter -m aggressive notes.txt\n"
@@ -163,6 +163,12 @@ def _build_main_parser() -> argparse.ArgumentParser:
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        default=False,
+        help="Update token-cutter by pulling the latest changes from git.",
     )
     _add_config_arguments(parser, default_strip_ansi=False)
     parser.add_argument(
@@ -374,7 +380,7 @@ def _build_hook_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "platform",
-        help="Target agent platform: antigravity, claude-code (claude), or copilot.",
+        help="Target agent platform: antigravity, claude-code (claude), cursor, gemini-cli (gemini), or copilot.",
     )
     parser.add_argument(
         "-m",
@@ -398,6 +404,12 @@ def _build_hook_parser() -> argparse.ArgumentParser:
         "--shell",
         default=None,
         help="Shell executable for `-c` wrapping (defaults to detected bash/zsh/sh).",
+    )
+    parser.add_argument(
+        "--skip-proxies",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Skip wrapping commands already prefixed with external token proxies like `rtk` (default: True).",
     )
     return parser
 
@@ -430,6 +442,7 @@ def _run_hook(argv: Sequence[str]) -> int:
             binary=binary,
             decision=args.decision,
             shell=args.shell,
+            skip_proxies=args.skip_proxies,
         )
     except ValueError as exc:
         sys.stderr.write(f"token-cutter: {exc}\n")
@@ -447,7 +460,8 @@ def _build_init_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "platform",
         help=(
-            "Target platform: antigravity, claude-code (claude), opencode, copilot, or all."
+            "Target platform: antigravity, claude-code (claude), cursor, gemini-cli (gemini), "
+            "codex, windsurf, cline, roo-code (roo), opencode, copilot, or all."
         ),
     )
     parser.add_argument(
@@ -470,6 +484,12 @@ def _build_init_parser() -> argparse.ArgumentParser:
         "--binary",
         default=None,
         help="Explicit path to token-cutter executable to embed in hook commands.",
+    )
+    parser.add_argument(
+        "--skip-proxies",
+        action="store_true",
+        default=False,
+        help="Configure hooks to skip commands already prefixed with external proxies like `rtk`.",
     )
     parser.add_argument(
         "--dry-run",
@@ -500,6 +520,7 @@ def _run_init(argv: Sequence[str]) -> int:
                 scope=effective_scope,
                 mode=args.mode,
                 binary=args.binary,
+                skip_proxies=args.skip_proxies,
                 dry_run=args.dry_run,
             )
         except ValueError as exc:
@@ -521,6 +542,48 @@ def _run_init(argv: Sequence[str]) -> int:
     return 0
 
 
+def _find_git_repo_root(start: Path | None = None) -> Path | None:
+    """Walk upward from the package directory to locate the git repository root."""
+    current = (start or Path(__file__).resolve().parent).resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _run_update(repo_root: Path | None = None) -> int:
+    """Pull the latest changes for token-cutter from its git repository."""
+    root = repo_root if repo_root is not None else _find_git_repo_root()
+    if root is None:
+        sys.stderr.write(
+            "token-cutter: cannot auto-update because no git repository was found. "
+            "Reinstall from git with: pip install -e .\n"
+        )
+        return 1
+
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        sys.stderr.write("token-cutter: git is not installed or not on PATH.\n")
+        return 1
+
+    proc = subprocess.run(
+        [git_bin, "-C", str(root), "pull", "--ff-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        if not proc.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        if not proc.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+    return proc.returncode
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``token-cutter`` CLI."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -530,9 +593,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_hook(raw_argv[1:])
     if raw_argv and raw_argv[0] == "init":
         return _run_init(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "update":
+        return _run_update()
 
     parser = _build_main_parser()
     args = parser.parse_args(raw_argv)
+
+    if args.update:
+        return _run_update()
 
     try:
         cfg = _config_from_args(args)
