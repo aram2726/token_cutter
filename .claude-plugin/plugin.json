@@ -1,0 +1,9 @@
+{
+  "name": "token-cutter",
+  "version": "0.1.0",
+  "description": "Automatically trims redundant whitespace and ANSI codes from Bash and tool outputs to reduce LLM token usage.",
+  "author": {
+    "name": "Aram"
+  },
+  "repository": "https://github.com/aram2726/token_cutter"
+}

@@ -1,0 +1,784 @@
+"""Agent hook handlers and installers for Antigravity, Claude Code, OpenCode, and Copilot."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sys
+from typing import Any
+
+from . import __version__
+from .core import CutConfig, Mode
+from .plugin import TokenCutterPlugin
+
+SUPPORTED_PLATFORMS = ("antigravity", "claude-code", "opencode", "copilot")
+PLATFORM_ALIASES: dict[str, str] = {
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "claude-code": "claude-code",
+    "claude": "claude-code",
+    "opencode": "opencode",
+    "copilot": "copilot",
+    "github-copilot": "copilot",
+}
+
+# Interactive or streaming commands that should never be buffered by `token-cutter exec`
+_INTERACTIVE_BINARIES = frozenset(
+    {
+        "vim",
+        "vi",
+        "nvim",
+        "nano",
+        "emacs",
+        "less",
+        "more",
+        "man",
+        "top",
+        "htop",
+        "btop",
+        "ssh",
+        "mosh",
+        "tmux",
+        "screen",
+        "watch",
+        "irb",
+        "pry",
+        "psql",
+        "mysql",
+        "sqlite3",
+        "mongosh",
+        "redis-cli",
+        "ftp",
+        "sftp",
+        "telnet",
+    }
+)
+
+# Tools whose output should not be whitespace-mutated (exact-match edits rely on original text)
+_FILE_READ_TOOLS = frozenset(
+    {
+        "read",
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "edit",
+        "edit_file",
+        "write",
+        "write_file",
+    }
+)
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_TRAILING_BG_RE = re.compile(r"(?<!&)&(?!&)\s*$")
+
+# Streaming log-following commands that never exit on their own
+_STREAMING_FOLLOW_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:tail|journalctl|stern|docker(?:\s+compose)?\s+logs|kubectl\s+logs)\b"
+    r"[^\n;&|]*(?:\s-[A-Za-z]*f|\s--follow)\b"
+)
+
+# Foreground dev servers and file watchers that block indefinitely
+_LONG_RUNNING_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|watch)\b"
+    r"|vite(?:\s|$)"
+    r"|next\s+dev\b"
+    r"|nuxt\s+dev\b"
+    r"|uvicorn\b"
+    r"|gunicorn\b"
+    r"|flask\s+run\b"
+    r"|[^\n;&|]*manage\.py\s+runserver\b"
+    r"|rails\s+(?:s|server)\b"
+    r"|cargo\s+watch\b"
+    r"|nodemon\b"
+    r"|(?:tsc|webpack|jest|vitest|pytest-watch|ptw)\b[^\n;&|]*(?:\s--watch\b|\s-w\b)"
+    r")"
+)
+
+# Privileged, destructive, or exact-patch commands that should never be rewritten/auto-allowed
+_RISKY_BINARIES = frozenset(
+    {
+        "sudo",
+        "su",
+        "doas",
+        "rm",
+        "rmdir",
+        "dd",
+        "mkfs",
+        "fdisk",
+        "diskutil",
+        "chmod",
+        "chown",
+        "kill",
+        "pkill",
+        "killall",
+        "reboot",
+        "shutdown",
+        "halt",
+        "patch",
+    }
+)
+
+_RISKY_PATTERNS_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:"
+    r"git\s+(?:push|reset|clean|rebase|format-patch|apply|am)\b"
+    r"|docker\s+(?:rm|rmi|system\s+prune|volume\s+rm)\b"
+    r"|kubectl\s+(?:delete|apply|patch|replace|drain)\b"
+    r"|terraform\s+(?:apply|destroy)\b"
+    r")|\|\s*(?:sh|bash|zsh|dash)\b"
+)
+
+_BARE_REPLS = frozenset(
+    {"python", "python3", "node", "bash", "zsh", "sh", "fish", "ruby", "lua"}
+)
+
+_POSIX_SHELL_NAMES = frozenset({"bash", "zsh", "sh", "dash", "ksh"})
+
+
+def detect_shell() -> str:
+    """Return a shell executable suitable for ``-c`` wrapping (prefers bash/zsh over bare sh)."""
+    env_shell = os.environ.get("SHELL", "").strip()
+    if env_shell:
+        shell_path = Path(env_shell)
+        if shell_path.name in _POSIX_SHELL_NAMES and shell_path.is_file():
+            return str(shell_path)
+    for candidate in ("bash", "zsh", "sh"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return "sh"
+
+
+def _extract_command_tokens(command: str) -> list[str]:
+    """Return tokens starting at the actual executable (skipping VAR=val and `env`)."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if Path(tok).name == "env":
+            idx += 1
+            # Skip simple env flags like `-i`, `-u VAR`
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-u", "-C", "-S") and idx < len(tokens):
+                    idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def normalize_platform(name: str) -> str:
+    """Resolve platform aliases to a canonical platform name."""
+    key = name.strip().lower().replace("_", "-")
+    if key in PLATFORM_ALIASES:
+        return PLATFORM_ALIASES[key]
+    valid = ", ".join(SUPPORTED_PLATFORMS)
+    raise ValueError(f"Unsupported platform {name!r}. Expected one of: {valid}")
+
+
+def should_wrap_command(command: str) -> bool:
+    """Return True if ``command`` is safe to wrap with ``token-cutter exec``."""
+    stripped = command.strip()
+    if not stripped:
+        return False
+
+    # Avoid double-wrapping or recursive hook invocations
+    if "token-cutter" in stripped or "token_cutter" in stripped:
+        return False
+
+    # Skip backgrounded, streaming, long-running dev servers, or risky/patch commands
+    if (
+        _TRAILING_BG_RE.search(stripped)
+        or _STREAMING_FOLLOW_RE.search(stripped)
+        or _LONG_RUNNING_RE.search(stripped)
+        or _RISKY_PATTERNS_RE.search(stripped)
+    ):
+        return False
+
+    # Inspect every command segment separated by &&, ||, ;, or |
+    segments = re.split(r"\s*(?:&&|\|\||[;|])\s*", stripped)
+    first_segment_tokens: list[str] | None = None
+    for segment in segments:
+        seg = segment.strip()
+        if not seg:
+            continue
+        cmd_tokens = _extract_command_tokens(seg)
+        if not cmd_tokens:
+            continue
+        if first_segment_tokens is None:
+            first_segment_tokens = cmd_tokens
+        binary_name = Path(cmd_tokens[0]).name.lower()
+        if binary_name in _INTERACTIVE_BINARIES or binary_name in _RISKY_BINARIES:
+            return False
+
+    if not first_segment_tokens:
+        return False
+
+    # Skip bare interactive language REPLs (e.g. `python3`, `FOO=1 python3`, `env node`)
+    first_cmd = Path(first_segment_tokens[0]).name.lower()
+    if first_cmd in _BARE_REPLS and len(first_segment_tokens) == 1:
+        return False
+
+    return True
+
+
+def wrap_shell_command(
+    command: str,
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    shell: str | None = None,
+) -> str:
+    """Wrap a shell command so its stdout/stderr are compacted via ``token-cutter exec``."""
+    resolved_mode = Mode.coerce(mode).value
+    resolved_shell = shell or detect_shell()
+    return (
+        f"{shlex.quote(binary)} exec -m {resolved_mode} -- "
+        f"{shlex.quote(resolved_shell)} -c {shlex.quote(command)}"
+    )
+
+
+def handle_antigravity_hook(
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    decision: str = "allow",
+    shell: str | None = None,
+) -> dict[str, Any]:
+    """Handle an Antigravity ``PreToolUse`` hook payload for ``run_command``."""
+    event = str(payload.get("hookEventName", "PreToolUse"))
+    if event != "PreToolUse":
+        return {}
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, Mapping):
+        return {}
+
+    if str(tool_call.get("name", "")) != "run_command":
+        return {}
+
+    args = tool_call.get("args")
+    if not isinstance(args, Mapping):
+        return {}
+
+    if args.get("IsDaemon"):
+        return {}
+
+    command = args.get("CommandLine")
+    if not isinstance(command, str) or not should_wrap_command(command):
+        return {}
+
+    return {
+        "decision": decision,
+        "overwrite": {
+            "CommandLine": wrap_shell_command(
+                command, mode=mode, binary=binary, shell=shell
+            ),
+        },
+    }
+
+
+def handle_claude_code_hook(
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    shell: str | None = None,
+) -> dict[str, Any]:
+    """Handle Claude Code ``PreToolUse`` (Bash) and ``PostToolUse`` hook payloads."""
+    event = str(payload.get("hook_event_name", ""))
+    tool_name = str(payload.get("tool_name", ""))
+
+    if event == "PreToolUse" or (not event and "tool_input" in payload and "tool_response" not in payload):
+        if tool_name and tool_name.lower() != "bash":
+            return {}
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, Mapping):
+            return {}
+        if tool_input.get("run_in_background"):
+            return {}
+        command = tool_input.get("command")
+        if not isinstance(command, str) or not should_wrap_command(command):
+            return {}
+
+        updated_input = dict(tool_input)
+        updated_input["command"] = wrap_shell_command(
+            command, mode=mode, binary=binary, shell=shell
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "updatedInput": updated_input,
+            }
+        }
+
+    if event == "PostToolUse" or "tool_response" in payload:
+        if tool_name.lower() in _FILE_READ_TOOLS:
+            return {}
+        response = payload.get("tool_response")
+        if response is None:
+            return {}
+        plugin = TokenCutterPlugin(
+            tool_output_config=CutConfig.for_tool_output(mode),
+        )
+        compacted = plugin.process_tool_output(response)
+        if compacted == response:
+            return {}
+        return {"updatedToolOutput": compacted}
+
+    return {}
+
+
+def handle_copilot_hook(
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    shell: str | None = None,
+) -> dict[str, Any]:
+    """Handle GitHub Copilot ``preToolUse`` / ``postToolUse`` hook payloads."""
+    tool_name = str(payload.get("toolName") or payload.get("tool_name") or "").lower()
+    raw_args = payload.get("toolArgs") or payload.get("tool_args")
+
+    if isinstance(raw_args, str):
+        try:
+            args: Any = json.loads(raw_args)
+        except json.JSONDecodeError:
+            args = {}
+    elif isinstance(raw_args, Mapping):
+        args = dict(raw_args)
+    else:
+        args = {}
+
+    if tool_name in {"bash", "shell", "run_in_terminal", "terminal", "run_command"}:
+        cmd = args.get("command") or args.get("CommandLine")
+        if isinstance(cmd, str) and should_wrap_command(cmd):
+            key = "command" if "command" in args else "CommandLine"
+            updated_args = dict(args)
+            updated_args[key] = wrap_shell_command(
+                cmd, mode=mode, binary=binary, shell=shell
+            )
+            return {
+                "updatedArgs": updated_args,
+            }
+
+    return {}
+
+
+def handle_hook_payload(
+    platform: str,
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    decision: str = "allow",
+    shell: str | None = None,
+) -> dict[str, Any]:
+    """Dispatch a hook JSON payload to the requested platform adapter."""
+    resolved = normalize_platform(platform)
+    if resolved == "antigravity":
+        return handle_antigravity_hook(
+            payload, mode=mode, binary=binary, decision=decision, shell=shell
+        )
+    if resolved == "claude-code":
+        return handle_claude_code_hook(payload, mode=mode, binary=binary, shell=shell)
+    if resolved == "copilot":
+        return handle_copilot_hook(payload, mode=mode, binary=binary, shell=shell)
+    raise ValueError(
+        f"Platform {resolved!r} uses a native TypeScript plugin rather than a stdin/stdout hook. "
+        "Install it with: token-cutter init opencode"
+    )
+
+
+def detect_binary_path() -> str:
+    """Resolve the best executable command for hook configs (prefers current venv binary)."""
+    venv_bin = Path(sys.executable).parent / "token-cutter"
+    if venv_bin.is_file():
+        return str(venv_bin)
+    found = shutil.which("token-cutter")
+    if found:
+        return found
+    return "token-cutter"
+
+
+def render_antigravity_plugin_json() -> dict[str, Any]:
+    return {
+        "name": "token-cutter",
+        "displayName": "Token Cutter",
+        "description": (
+            "Automatically trims redundant whitespace and ANSI codes from shell command "
+            "outputs so LLMs do not burn extra tokens."
+        ),
+        "version": __version__,
+        "author": "Aram",
+        "repository": "https://github.com/aram2726/token_cutter",
+        "suggestedPrompts": [
+            "Run tests with compacted output via token-cutter",
+            "Compact whitespace in this file using token-cutter",
+            "Check token savings on my git diff with token-cutter",
+        ],
+    }
+
+
+def render_antigravity_hooks_json(
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+) -> dict[str, Any]:
+    resolved_mode = Mode.coerce(mode).value
+    cmd = f"{shlex.quote(binary)} hook antigravity -m {resolved_mode} --binary {shlex.quote(binary)}"
+    return {
+        "token-cutter": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
+
+def render_claude_plugin_json() -> dict[str, Any]:
+    return {
+        "name": "token-cutter",
+        "version": __version__,
+        "description": (
+            "Automatically trims redundant whitespace and ANSI codes from Bash and tool "
+            "outputs to reduce LLM token usage."
+        ),
+        "author": {"name": "Aram"},
+        "repository": "https://github.com/aram2726/token_cutter",
+    }
+
+
+def render_claude_hooks_json(
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+) -> dict[str, Any]:
+    resolved_mode = Mode.coerce(mode).value
+    cmd = f"{shlex.quote(binary)} hook claude-code -m {resolved_mode} --binary {shlex.quote(binary)}"
+    return {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
+
+def render_copilot_hooks_json(
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+) -> dict[str, Any]:
+    resolved_mode = Mode.coerce(mode).value
+    cmd = f"{shlex.quote(binary)} hook copilot -m {resolved_mode} --binary {shlex.quote(binary)}"
+    return {
+        "version": 1,
+        "hooks": {
+            "preToolUse": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeoutSec": 10,
+                }
+            ]
+        },
+    }
+
+
+def render_copilot_instructions_md(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
+    resolved_mode = Mode.coerce(mode).value
+    return (
+        "# Token Cutter Instructions\n\n"
+        "When running verbose shell commands (such as test suites, diffs, or logs), "
+        f"wrap them with `token-cutter exec -m {resolved_mode} -- <command>` so redundant "
+        "whitespace and ANSI escape codes are stripped before entering context.\n"
+    )
+
+
+def render_opencode_plugin_ts(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
+    resolved_mode = Mode.coerce(mode).value
+    return f"""// Auto-generated by token-cutter v{__version__}
+// OpenCode v2 plugin: compacts redundant whitespace and ANSI codes in tool outputs and model context.
+// Override mode via env var: TOKEN_CUTTER_MODE=code-safe | aggressive
+
+const ANSI_RE = /\\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)|[@-Z\\\\-_])/g;
+const UNICODE_SPACES_RE = /[\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]/g;
+const ZERO_WIDTH_RE = /[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g;
+const TRAILING_WS_RE = /[ \\t]+$/g;
+const INLINE_WS_RE = /[ \\t]{{2,}}/g;
+const DIFF_HUNK_RE = /^@@ -\\d+(?:,\\d+)? \\+\\d+(?:,\\d+)? @@/;
+const FILE_READ_TOOLS = new Set(["read", "read_file", "view_file", "edit", "write"]);
+
+export function cutWhitespace(text: string, mode: string, stripAnsi: boolean): string {{
+  if (!text) return text;
+  let s = text.replace(/\\r\\n?/g, "\\n");
+  if (stripAnsi) s = s.replace(ANSI_RE, "");
+  s = s.replace(ZERO_WIDTH_RE, "").replace(UNICODE_SPACES_RE, " ");
+
+  const aggressive = mode === "aggressive";
+  const maxBlank = aggressive ? 0 : 1;
+  const out: string[] = [];
+  let blankCount = 0;
+  let inDiffHunk = false;
+
+  for (const raw of s.split("\\n")) {{
+    if (!aggressive) {{
+      if (DIFF_HUNK_RE.test(raw)) {{
+        inDiffHunk = true;
+      }} else if (inDiffHunk && raw && ![" ", "+", "-", "\\\\"].includes(raw[0])) {{
+        inDiffHunk = false;
+      }}
+      if (inDiffHunk && raw === " ") {{
+        blankCount = 0;
+        out.push(" ");
+        continue;
+      }}
+    }}
+
+    let line = raw.replace(TRAILING_WS_RE, "");
+    if (aggressive) {{
+      line = line.replace(/^[ \\t]+/, "").replace(INLINE_WS_RE, " ");
+    }}
+    if (line.trim() === "") {{
+      blankCount += 1;
+      if (blankCount <= maxBlank) out.push("");
+    }} else {{
+      blankCount = 0;
+      out.push(line);
+    }}
+  }}
+
+  while (out.length > 0 && out[0] === "") out.shift();
+  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  return out.join("\\n");
+}}
+
+export default {{
+  id: "token-cutter",
+  async setup(ctx: any) {{
+    const mode = (process.env.TOKEN_CUTTER_MODE || "{resolved_mode}").toLowerCase();
+
+    if (ctx?.tool?.hook) {{
+      await ctx.tool.hook("execute.after", async (event: any) => {{
+        const toolName = String(event?.tool || "").toLowerCase();
+        if (FILE_READ_TOOLS.has(toolName)) return;
+        const res = event?.result;
+        if (!res || typeof res !== "object") return;
+
+        if (typeof res.output === "string") {{
+          res.output = cutWhitespace(res.output, mode, true);
+        }} else if (res.output && typeof res.output === "object" && typeof res.output.output === "string") {{
+          res.output.output = cutWhitespace(res.output.output, mode, true);
+        }}
+
+        if (Array.isArray(res.content)) {{
+          for (const block of res.content) {{
+            if (block?.type === "text" && typeof block.text === "string") {{
+              block.text = cutWhitespace(block.text, mode, true);
+            }}
+          }}
+        }}
+      }});
+    }}
+
+    if (ctx?.session?.hook) {{
+      await ctx.session.hook("context", async (event: any) => {{
+        if (!Array.isArray(event?.messages)) return;
+        for (const msg of event.messages) {{
+          if (!Array.isArray(msg?.content)) continue;
+          for (const part of msg.content) {{
+            if (!part || typeof part !== "object") continue;
+            if (part.type === "text" && typeof part.text === "string") {{
+              part.text = cutWhitespace(part.text, mode, false);
+            }} else if (part.type === "tool-result") {{
+              const toolName = String(part.name || "").toLowerCase();
+              if (FILE_READ_TOOLS.has(toolName)) continue;
+              if (part.result?.type === "text" && typeof part.result.value === "string") {{
+                part.result.value = cutWhitespace(part.result.value, mode, true);
+              }}
+            }}
+          }}
+        }}
+      }});
+    }}
+  }},
+}};
+"""
+
+
+def _write_json(path: Path, data: Mapping[str, Any], *, dry_run: bool) -> None:
+    if dry_run:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_text(path: Path, content: str, *, dry_run: bool) -> None:
+    if dry_run:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _merge_claude_settings(
+    settings_path: Path,
+    *,
+    mode: Mode | str,
+    binary: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if settings_path.is_file():
+        loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+
+    hooks_section = existing.setdefault("hooks", {})
+    if not isinstance(hooks_section, dict):
+        hooks_section = {}
+        existing["hooks"] = hooks_section
+
+    pre_list = hooks_section.setdefault("PreToolUse", [])
+    if not isinstance(pre_list, list):
+        pre_list = []
+        hooks_section["PreToolUse"] = pre_list
+
+    desired_entry = render_claude_hooks_json(mode=mode, binary=binary)["hooks"]["PreToolUse"][0]
+
+    # Replace any previous token-cutter Bash hook entry to stay idempotent
+    filtered = [
+        entry
+        for entry in pre_list
+        if not (
+            isinstance(entry, dict)
+            and any(
+                isinstance(h, dict) and "token-cutter" in str(h.get("command", ""))
+                for h in entry.get("hooks", [])
+            )
+        )
+    ]
+    filtered.append(desired_entry)
+    hooks_section["PreToolUse"] = filtered
+
+    _write_json(settings_path, existing, dry_run=dry_run)
+    return existing
+
+
+def install_integration(
+    platform: str,
+    *,
+    scope: str = "project",
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str | None = None,
+    project_root: str | Path | None = None,
+    home_dir: str | Path | None = None,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Generate and install plugin/hook config files for an AI coding agent."""
+    resolved_platform = normalize_platform(platform)
+    if scope not in ("project", "global"):
+        raise ValueError(f"Invalid scope {scope!r}. Expected 'project' or 'global'.")
+
+    root = Path(project_root) if project_root is not None else Path.cwd()
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    resolved_bin = binary or detect_binary_path()
+    written: list[Path] = []
+
+    if resolved_platform == "antigravity":
+        base_dir = (
+            home / ".gemini" / "config" / "plugins" / "token-cutter"
+            if scope == "global"
+            else root / ".agents" / "plugins" / "token-cutter"
+        )
+        plugin_path = base_dir / "plugin.json"
+        hooks_path = base_dir / "hooks.json"
+        _write_json(plugin_path, render_antigravity_plugin_json(), dry_run=dry_run)
+        _write_json(
+            hooks_path,
+            render_antigravity_hooks_json(mode=mode, binary=resolved_bin),
+            dry_run=dry_run,
+        )
+        written.extend([plugin_path, hooks_path])
+
+    elif resolved_platform == "claude-code":
+        settings_path = (
+            home / ".claude" / "settings.json"
+            if scope == "global"
+            else root / ".claude" / "settings.json"
+        )
+        _merge_claude_settings(
+            settings_path,
+            mode=mode,
+            binary=resolved_bin,
+            dry_run=dry_run,
+        )
+        written.append(settings_path)
+
+    elif resolved_platform == "opencode":
+        plugin_path = (
+            home / ".config" / "opencode" / "plugins" / "token-cutter.ts"
+            if scope == "global"
+            else root / ".opencode" / "plugins" / "token-cutter.ts"
+        )
+        _write_text(plugin_path, render_opencode_plugin_ts(mode=mode), dry_run=dry_run)
+        written.append(plugin_path)
+
+    elif resolved_platform == "copilot":
+        if scope == "global":
+            hooks_path = home / ".copilot" / "hooks" / "token-cutter.json"
+            _write_json(
+                hooks_path,
+                render_copilot_hooks_json(mode=mode, binary=resolved_bin),
+                dry_run=dry_run,
+            )
+            written.append(hooks_path)
+        else:
+            hooks_path = root / ".github" / "hooks" / "token-cutter.json"
+            instr_path = root / ".github" / "instructions" / "token-cutter.instructions.md"
+            _write_json(
+                hooks_path,
+                render_copilot_hooks_json(mode=mode, binary=resolved_bin),
+                dry_run=dry_run,
+            )
+            _write_text(
+                instr_path,
+                render_copilot_instructions_md(mode=mode),
+                dry_run=dry_run,
+            )
+            written.extend([hooks_path, instr_path])
+
+    return written
