@@ -16,6 +16,8 @@ from token_cutter.hooks import (
     handle_antigravity_hook,
     handle_claude_code_hook,
     handle_copilot_hook,
+    handle_cursor_hook,
+    handle_gemini_cli_hook,
     install_integration,
     should_wrap_command,
     wrap_shell_command,
@@ -172,6 +174,71 @@ class TestHookLogic(unittest.TestCase):
         self.assertNotIn("permissionDecision", out)
         self.assertIn("token-cutter exec -m code-safe -- bash -c", out["updatedArgs"]["command"])
 
+    def test_rtk_proxy_interoperability(self) -> None:
+        # Skips rtk-prefixed commands by default so token-cutter never blocks or double-wraps rtk
+        self.assertFalse(should_wrap_command("rtk git status"))
+        self.assertFalse(should_wrap_command("cd repo && rtk cargo test"))
+        self.assertTrue(should_wrap_command("git status"))
+        # Can still opt in to wrapping rtk output explicitly with skip_proxies=False
+        self.assertTrue(should_wrap_command("rtk git status", skip_proxies=False))
+
+    def test_cursor_hook(self) -> None:
+        payload = {"command": "pytest -q", "cwd": "/tmp/repo"}
+        out = handle_cursor_hook(
+            payload, mode="code-safe", binary="token-cutter", shell="bash"
+        )
+        self.assertEqual(out["permission"], "allow")
+        self.assertIn(
+            "token-cutter exec -m code-safe -- bash -c",
+            out["updated_input"]["command"],
+        )
+
+        # Skips rtk when skip_proxies=True
+        self.assertEqual(
+            handle_cursor_hook({"command": "rtk git diff"}, skip_proxies=True),
+            {},
+        )
+
+        # Handles preToolUse style payload
+        pre_payload = {
+            "tool_name": "Shell",
+            "tool_input": {"command": "git status"},
+        }
+        pre_out = handle_cursor_hook(
+            pre_payload, mode="aggressive", binary="token-cutter", shell="bash"
+        )
+        self.assertIn(
+            "token-cutter exec -m aggressive -- bash -c",
+            pre_out["updated_input"]["command"],
+        )
+
+        # Ignores non-shell tools
+        self.assertEqual(
+            handle_cursor_hook({"tool_name": "Read", "tool_input": {"path": "a.py"}}),
+            {},
+        )
+
+    def test_gemini_cli_hook(self) -> None:
+        payload = {
+            "hook_event_name": "BeforeTool",
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "git log -n 5", "description": "Recent commits"},
+        }
+        out = handle_gemini_cli_hook(
+            payload, mode="code-safe", binary="token-cutter", shell="bash"
+        )
+        tool_input = out["hookSpecificOutput"]["tool_input"]
+        self.assertEqual(tool_input["description"], "Recent commits")
+        self.assertIn("token-cutter exec -m code-safe -- bash -c", tool_input["command"])
+
+        # Ignores non-shell tools
+        non_shell = {
+            "hook_event_name": "BeforeTool",
+            "tool_name": "write_file",
+            "tool_input": {"file_path": "a.txt", "content": "hi"},
+        }
+        self.assertEqual(handle_gemini_cli_hook(non_shell), {})
+
     def test_install_integrations_all_platforms(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             project = Path(tmpdir) / "proj"
@@ -257,6 +324,74 @@ class TestHookLogic(unittest.TestCase):
             self.assertEqual(len(cop_paths), 2)
             self.assertTrue((project / ".github/hooks/token-cutter.json").is_file())
             self.assertTrue((project / ".github/instructions/token-cutter.instructions.md").is_file())
+
+            # Cursor merges cleanly alongside existing rtk hook and stays idempotent
+            cursor_hooks = project / ".cursor/hooks.json"
+            cursor_hooks.parent.mkdir(parents=True)
+            cursor_hooks.write_text(
+                json.dumps({"version": 1, "hooks": {"beforeShellExecution": [{"command": "rtk-hook"}]}}),
+                encoding="utf-8",
+            )
+            cur_paths = install_integration(
+                "cursor",
+                scope="project",
+                binary="/usr/local/bin/token-cutter",
+                skip_proxies=True,
+                project_root=project,
+                home_dir=home,
+            )
+            self.assertEqual(len(cur_paths), 2)
+            self.assertTrue((project / ".cursor/rules/token-cutter.mdc").is_file())
+            install_integration(
+                "cursor",
+                scope="project",
+                mode="aggressive",
+                binary="/usr/local/bin/token-cutter",
+                skip_proxies=True,
+                project_root=project,
+                home_dir=home,
+            )
+            cur_data = json.loads(cursor_hooks.read_text(encoding="utf-8"))
+            before_hooks = cur_data["hooks"]["beforeShellExecution"]
+            self.assertEqual(len(before_hooks), 2)
+            self.assertEqual(before_hooks[0]["command"], "rtk-hook")
+            self.assertIn("--skip-proxies", before_hooks[1]["command"])
+            self.assertIn("-m aggressive", before_hooks[1]["command"])
+
+            # Gemini CLI merges cleanly alongside existing hooks
+            gemini_settings = project / ".gemini/settings.json"
+            gemini_settings.parent.mkdir(parents=True)
+            gemini_settings.write_text(
+                json.dumps({"hooks": {"BeforeTool": [{"matcher": "run_shell_command", "hooks": [{"type": "command", "command": "rtk-gemini"}]}]}}),
+                encoding="utf-8",
+            )
+            install_integration(
+                "gemini",
+                scope="project",
+                binary="/usr/local/bin/token-cutter",
+                project_root=project,
+                home_dir=home,
+            )
+            gem_data = json.loads(gemini_settings.read_text(encoding="utf-8"))
+            self.assertEqual(len(gem_data["hooks"]["BeforeTool"]), 2)
+
+            # Codex merges idempotently into AGENTS.md preserving existing content
+            agents_md = project / "AGENTS.md"
+            agents_md.write_text("# Existing Agent Rules\n\nUse rtk when available.\n", encoding="utf-8")
+            install_integration("codex", scope="project", project_root=project, home_dir=home)
+            install_integration("codex", scope="project", mode="aggressive", project_root=project, home_dir=home)
+            agents_text = agents_md.read_text(encoding="utf-8")
+            self.assertIn("Use rtk when available.", agents_text)
+            self.assertEqual(agents_text.count("<!-- token-cutter:start -->"), 1)
+            self.assertIn("-m aggressive", agents_text)
+
+            # Windsurf, Cline, and Roo Code
+            ws_paths = install_integration("windsurf", scope="project", project_root=project, home_dir=home)
+            self.assertTrue(ws_paths[0].is_file())
+            cline_paths = install_integration("cline", scope="project", project_root=project, home_dir=home)
+            self.assertTrue(cline_paths[0].is_file())
+            roo_paths = install_integration("roo", scope="project", project_root=project, home_dir=home)
+            self.assertTrue(roo_paths[0].is_file())
 
             # Dry run does not create files
             dry_home = Path(tmpdir) / "dry_home"

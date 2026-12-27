@@ -23,8 +23,9 @@ Prompts, scraped docs, diffs, and CLI tool outputs often contain trailing spaces
   - Sync & async decorators: `@plugin.wrap_tool`, `@plugin.wrap_llm`, and `@plugin.wrap_chat_completions`.
   - Duck-typed `before_model_callback` and `after_tool_callback` hooks for agent frameworks (such as Google ADK).
   - Composable `PluginPipeline`, pluggable `token_counter`, and cumulative `SessionStats`.
-- **Automatic AI Coding Agent Plugins**:
-  - One-command installer (`token-cutter init <platform>`) and bundled plugin manifests for **Antigravity**, **Claude Code**, **OpenCode**, and **GitHub Copilot**.
+- **Automatic AI Coding Agent Plugins & Rules**:
+  - One-command installer (`token-cutter init <platform>`) for **Antigravity**, **Claude Code**, **Cursor**, **Gemini CLI**, **OpenAI Codex**, **Windsurf**, **Cline**, **Roo Code**, **OpenCode**, and **GitHub Copilot**.
+  - Composes cleanly alongside other CLI token-reduction proxies like [`rtk`](https://github.com/rtk-ai/rtk) (preserves existing hooks/rules on install, with optional `--skip-proxies` to avoid double-wrapping `rtk`-prefixed commands).
 - **CLI (`token-cutter` / `python -m token_cutter`)**:
   - Works on `stdin`, files (including `--in-place`), JSON LLM message payloads (`--json-messages`), wrapped shell commands (`token-cutter exec -- <cmd>`), and agent hooks (`token-cutter hook <platform>`).
 
@@ -202,7 +203,7 @@ PASS tests/test_cli.py
 [token-cutter] chars: 119 -> 72 (saved 47, 39.5%) | est. tokens: 30 -> 18 (saved ~12)
 ```
 
-## Automatic Agent Integrations (Antigravity, Claude Code, OpenCode, Copilot)
+## Automatic Agent Integrations (Antigravity, Claude Code, Cursor, Gemini CLI, Codex, Windsurf, Cline, Roo Code, OpenCode, Copilot)
 
 Once `token-cutter` is installed, you can wire it into your AI coding agent so verbose shell/tool outputs (and chat messages in OpenCode) are compacted **automatically** on every turn.
 
@@ -215,6 +216,20 @@ token-cutter init antigravity
 # Claude Code (merges PreToolUse Bash hook into .claude/settings.json or ~/.claude/settings.json)
 token-cutter init claude-code --scope global
 
+# Cursor (merges beforeShellExecution hook into .cursor/hooks.json + .cursor/rules/token-cutter.mdc)
+token-cutter init cursor --scope global
+
+# Gemini CLI (merges BeforeTool hook on run_shell_command into .gemini/settings.json or ~/.gemini/settings.json)
+token-cutter init gemini-cli --scope global
+
+# OpenAI Codex (idempotently merges section into AGENTS.md or ~/.codex/AGENTS.md)
+token-cutter init codex --scope global
+
+# Windsurf, Cline, and Roo Code (writes/merges agent rules)
+token-cutter init windsurf --scope project
+token-cutter init cline --scope project
+token-cutter init roo-code --scope project
+
 # OpenCode v2 (writes .opencode/plugins/token-cutter.ts or ~/.config/opencode/plugins/token-cutter.ts)
 token-cutter init opencode --scope global
 
@@ -225,11 +240,18 @@ token-cutter init copilot --scope project
 token-cutter init all --dry-run
 ```
 
-Pass `-m aggressive` if you want aggressive compaction by default instead of `code-safe`:
+Pass `-m aggressive` if you want aggressive compaction by default instead of `code-safe`, or `--skip-proxies` if you already use [`rtk`](https://github.com/rtk-ai/rtk) and want `token-cutter` hooks to skip commands already prefixed with `rtk`:
 
 ```bash
-token-cutter init claude-code --scope global -m aggressive
+token-cutter init claude-code --scope global -m aggressive --skip-proxies
 ```
+
+### Using Alongside `rtk` (and Other CLI Proxies)
+
+`token-cutter` is designed to work smoothly alongside tools like [`rtk-ai/rtk`](https://github.com/rtk-ai/rtk) without blocking or interfering with them:
+- **Never blocks `rtk` by default**: `token-cutter` hooks automatically skip commands already prefixed with `rtk` (returning `{}`), so `rtk` handles its supported commands untouched while `token-cutter` compacts everything else.
+- **Non-destructive config merging**: `token-cutter init` appends idempotently into shared hook/instruction files (`.claude/settings.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `AGENTS.md`, Windsurf `global_rules.md`) without overwriting existing `rtk` hooks or rules.
+- **Optional opt-in wrapping**: pass `--no-skip-proxies` (or set `TOKEN_CUTTER_WRAP_PROXIES=1`) if you explicitly want `token-cutter` hooks to wrap `rtk` outputs as well.
 
 ### How Each Integration Works
 
@@ -237,6 +259,10 @@ token-cutter init claude-code --scope global -m aggressive
 | :--- | :--- | :--- | :--- |
 | **Antigravity** | `plugin.json` + `hooks.json` in `~/.gemini/config/plugins/token-cutter/` *(global required for hooks)* | `PreToolUse` hook on `run_command` calling `token-cutter hook antigravity` | Shell command outputs (`stdout`/`stderr` + ANSI stripped) |
 | **Claude Code** | `PreToolUse` hook merged into `~/.claude/settings.json` (or `.claude/settings.json`), plus bundled `.claude-plugin/plugin.json` & `hooks/hooks.json` | `PreToolUse` on `Bash` (and optional `PostToolUse`) calling `token-cutter hook claude-code` | Bash command outputs & non-file tool outputs |
+| **Cursor** | `beforeShellExecution` hook merged into `~/.cursor/hooks.json` (or `.cursor/hooks.json`) + `.cursor/rules/token-cutter.mdc` | `beforeShellExecution` hook calling `token-cutter hook cursor` | Shell command outputs (`stdout`/`stderr` + ANSI stripped) |
+| **Gemini CLI** | `BeforeTool` hook merged into `~/.gemini/settings.json` (or `.gemini/settings.json`) | `BeforeTool` on `run_shell_command` calling `token-cutter hook gemini-cli` | Shell command outputs (`stdout`/`stderr` + ANSI stripped) |
+| **OpenAI Codex** | Section merged into `AGENTS.md` (or `~/.codex/AGENTS.md`) | Agent instructions for wrapping verbose commands with `token-cutter exec` | Verbose shell commands run by Codex |
+| **Windsurf / Cline / Roo Code** | `.windsurf/rules/token-cutter.md` (or `global_rules.md`), `.clinerules/token-cutter.md`, `.roo/rules/token-cutter.md` | Agent rules for wrapping verbose commands with `token-cutter exec` | Verbose shell commands run by the agent |
 | **OpenCode** (v2+) | `~/.config/opencode/plugins/token-cutter.ts` (or `.opencode/plugins/token-cutter.ts`) | Native v2 TS plugin (`{ id, setup(ctx) }`) using `ctx.tool.hook("execute.after")` + `ctx.session.hook("context")` | Both tool outputs **and** model context messages before LLM dispatch |
 | **GitHub Copilot** | `.github/hooks/token-cutter.json` + `.github/instructions/token-cutter.instructions.md` | `preToolUse` hook calling `token-cutter hook copilot` + Copilot instructions | Shell/terminal command outputs |
 

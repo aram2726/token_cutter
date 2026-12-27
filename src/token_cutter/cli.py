@@ -145,10 +145,10 @@ def _build_main_parser() -> argparse.ArgumentParser:
             "Subcommands:\n"
             "  token-cutter exec [OPTIONS] -- <command...>\n"
             "      Run a command and compact its stdout/stderr before outputting.\n"
-            "  token-cutter hook <antigravity|claude-code|copilot> [OPTIONS]\n"
+            "  token-cutter hook <antigravity|claude-code|cursor|gemini-cli|copilot> [OPTIONS]\n"
             "      Handle a coding-agent hook JSON payload on stdin.\n"
-            "  token-cutter init <antigravity|claude-code|opencode|copilot|all> [OPTIONS]\n"
-            "      Install automatic plugin/hook configuration for an AI coding agent.\n\n"
+            "  token-cutter init <antigravity|claude-code|cursor|gemini-cli|codex|windsurf|cline|roo-code|opencode|copilot|all> [OPTIONS]\n"
+            "      Install automatic plugin/hook/rules configuration for an AI coding agent.\n\n"
             "Examples:\n"
             "  cat prompt.txt | token-cutter --stats\n"
             "  token-cutter -m aggressive notes.txt\n"
@@ -374,7 +374,7 @@ def _build_hook_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "platform",
-        help="Target agent platform: antigravity, claude-code (claude), or copilot.",
+        help="Target agent platform: antigravity, claude-code (claude), cursor, gemini-cli (gemini), or copilot.",
     )
     parser.add_argument(
         "-m",
@@ -398,6 +398,12 @@ def _build_hook_parser() -> argparse.ArgumentParser:
         "--shell",
         default=None,
         help="Shell executable for `-c` wrapping (defaults to detected bash/zsh/sh).",
+    )
+    parser.add_argument(
+        "--skip-proxies",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Skip wrapping commands already prefixed with external token proxies like `rtk` (default: True).",
     )
     return parser
 
@@ -430,6 +436,7 @@ def _run_hook(argv: Sequence[str]) -> int:
             binary=binary,
             decision=args.decision,
             shell=args.shell,
+            skip_proxies=args.skip_proxies,
         )
     except ValueError as exc:
         sys.stderr.write(f"token-cutter: {exc}\n")
@@ -447,7 +454,8 @@ def _build_init_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "platform",
         help=(
-            "Target platform: antigravity, claude-code (claude), opencode, copilot, or all."
+            "Target platform: antigravity, claude-code (claude), cursor, gemini-cli (gemini), "
+            "codex, windsurf, cline, roo-code (roo), opencode, copilot, or all."
         ),
     )
     parser.add_argument(
@@ -470,6 +478,12 @@ def _build_init_parser() -> argparse.ArgumentParser:
         "--binary",
         default=None,
         help="Explicit path to token-cutter executable to embed in hook commands.",
+    )
+    parser.add_argument(
+        "--skip-proxies",
+        action="store_true",
+        default=False,
+        help="Configure hooks to skip commands already prefixed with external proxies like `rtk`.",
     )
     parser.add_argument(
         "--dry-run",
@@ -500,6 +514,7 @@ def _run_init(argv: Sequence[str]) -> int:
                 scope=effective_scope,
                 mode=args.mode,
                 binary=args.binary,
+                skip_proxies=args.skip_proxies,
                 dry_run=args.dry_run,
             )
         except ValueError as exc:

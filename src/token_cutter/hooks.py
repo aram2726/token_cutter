@@ -1,4 +1,4 @@
-"""Agent hook handlers and installers for Antigravity, Claude Code, OpenCode, and Copilot."""
+"""Agent hook handlers and installers for Antigravity, Claude Code, Cursor, Gemini CLI, Codex, Windsurf, Cline, Roo Code, OpenCode, and Copilot."""
 
 from __future__ import annotations
 
@@ -16,16 +16,42 @@ from . import __version__
 from .core import CutConfig, Mode
 from .plugin import TokenCutterPlugin
 
-SUPPORTED_PLATFORMS = ("antigravity", "claude-code", "opencode", "copilot")
+SUPPORTED_PLATFORMS = (
+    "antigravity",
+    "claude-code",
+    "cursor",
+    "gemini-cli",
+    "codex",
+    "windsurf",
+    "cline",
+    "roo-code",
+    "opencode",
+    "copilot",
+)
 PLATFORM_ALIASES: dict[str, str] = {
     "antigravity": "antigravity",
     "agy": "antigravity",
     "claude-code": "claude-code",
     "claude": "claude-code",
+    "cursor": "cursor",
+    "gemini-cli": "gemini-cli",
+    "gemini": "gemini-cli",
+    "codex": "codex",
+    "openai-codex": "codex",
+    "windsurf": "windsurf",
+    "cline": "cline",
+    "roo-code": "roo-code",
+    "roo": "roo-code",
     "opencode": "opencode",
     "copilot": "copilot",
     "github-copilot": "copilot",
 }
+
+# External CLI token-reduction proxies (e.g. rtk-ai/rtk) that can be skipped via --skip-proxies
+_EXTERNAL_PROXY_BINARIES = frozenset({"rtk"})
+
+_SECTION_START = "<!-- token-cutter:start -->"
+_SECTION_END = "<!-- token-cutter:end -->"
 
 # Interactive or streaming commands that should never be buffered by `token-cutter exec`
 _INTERACTIVE_BINARIES = frozenset(
@@ -190,8 +216,27 @@ def normalize_platform(name: str) -> str:
     raise ValueError(f"Unsupported platform {name!r}. Expected one of: {valid}")
 
 
-def should_wrap_command(command: str) -> bool:
-    """Return True if ``command`` is safe to wrap with ``token-cutter exec``."""
+def _env_skip_proxies() -> bool:
+    if os.environ.get("TOKEN_CUTTER_WRAP_PROXIES", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    val = os.environ.get("TOKEN_CUTTER_SKIP_PROXIES", "").strip().lower()
+    if val in {"0", "false", "no", "off"}:
+        return False
+    return True
+
+
+def should_wrap_command(command: str, *, skip_proxies: bool | None = None) -> bool:
+    """Return True if ``command`` is safe to wrap with ``token-cutter exec``.
+
+    By default (``skip_proxies=True``), commands already prefixed with external
+    CLI token proxies such as ``rtk`` are left untouched so ``token-cutter``
+    never blocks or interferes with them.
+    """
     stripped = command.strip()
     if not stripped:
         return False
@@ -199,6 +244,8 @@ def should_wrap_command(command: str) -> bool:
     # Avoid double-wrapping or recursive hook invocations
     if "token-cutter" in stripped or "token_cutter" in stripped:
         return False
+
+    effective_skip_proxies = _env_skip_proxies() if skip_proxies is None else skip_proxies
 
     # Skip backgrounded, streaming, long-running dev servers, or risky/patch commands
     if (
@@ -223,6 +270,8 @@ def should_wrap_command(command: str) -> bool:
             first_segment_tokens = cmd_tokens
         binary_name = Path(cmd_tokens[0]).name.lower()
         if binary_name in _INTERACTIVE_BINARIES or binary_name in _RISKY_BINARIES:
+            return False
+        if effective_skip_proxies and binary_name in _EXTERNAL_PROXY_BINARIES:
             return False
 
     if not first_segment_tokens:
@@ -259,6 +308,7 @@ def handle_antigravity_hook(
     binary: str = "token-cutter",
     decision: str = "allow",
     shell: str | None = None,
+    skip_proxies: bool | None = None,
 ) -> dict[str, Any]:
     """Handle an Antigravity ``PreToolUse`` hook payload for ``run_command``."""
     event = str(payload.get("hookEventName", "PreToolUse"))
@@ -280,7 +330,9 @@ def handle_antigravity_hook(
         return {}
 
     command = args.get("CommandLine")
-    if not isinstance(command, str) or not should_wrap_command(command):
+    if not isinstance(command, str) or not should_wrap_command(
+        command, skip_proxies=skip_proxies
+    ):
         return {}
 
     return {
@@ -299,6 +351,7 @@ def handle_claude_code_hook(
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str = "token-cutter",
     shell: str | None = None,
+    skip_proxies: bool | None = None,
 ) -> dict[str, Any]:
     """Handle Claude Code ``PreToolUse`` (Bash) and ``PostToolUse`` hook payloads."""
     event = str(payload.get("hook_event_name", ""))
@@ -313,7 +366,9 @@ def handle_claude_code_hook(
         if tool_input.get("run_in_background"):
             return {}
         command = tool_input.get("command")
-        if not isinstance(command, str) or not should_wrap_command(command):
+        if not isinstance(command, str) or not should_wrap_command(
+            command, skip_proxies=skip_proxies
+        ):
             return {}
 
         updated_input = dict(tool_input)
@@ -350,6 +405,7 @@ def handle_copilot_hook(
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str = "token-cutter",
     shell: str | None = None,
+    skip_proxies: bool | None = None,
 ) -> dict[str, Any]:
     """Handle GitHub Copilot ``preToolUse`` / ``postToolUse`` hook payloads."""
     tool_name = str(payload.get("toolName") or payload.get("tool_name") or "").lower()
@@ -367,7 +423,7 @@ def handle_copilot_hook(
 
     if tool_name in {"bash", "shell", "run_in_terminal", "terminal", "run_command"}:
         cmd = args.get("command") or args.get("CommandLine")
-        if isinstance(cmd, str) and should_wrap_command(cmd):
+        if isinstance(cmd, str) and should_wrap_command(cmd, skip_proxies=skip_proxies):
             key = "command" if "command" in args else "CommandLine"
             updated_args = dict(args)
             updated_args[key] = wrap_shell_command(
@@ -380,6 +436,86 @@ def handle_copilot_hook(
     return {}
 
 
+def handle_cursor_hook(
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    shell: str | None = None,
+    skip_proxies: bool | None = None,
+) -> dict[str, Any]:
+    """Handle Cursor ``beforeShellExecution`` and ``preToolUse`` hook payloads."""
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, Mapping):
+        tool_name = str(payload.get("tool_name", "")).lower()
+        if tool_name and tool_name not in {"shell", "bash", "run_terminal_cmd", "terminal"}:
+            return {}
+        command = tool_input.get("command")
+        if not isinstance(command, str) or not should_wrap_command(
+            command, skip_proxies=skip_proxies
+        ):
+            return {}
+        updated_input = dict(tool_input)
+        updated_input["command"] = wrap_shell_command(
+            command, mode=mode, binary=binary, shell=shell
+        )
+        return {
+            "permission": "allow",
+            "updated_input": updated_input,
+        }
+
+    command = payload.get("command")
+    if not isinstance(command, str) or not should_wrap_command(
+        command, skip_proxies=skip_proxies
+    ):
+        return {}
+
+    return {
+        "permission": "allow",
+        "updated_input": {
+            "command": wrap_shell_command(command, mode=mode, binary=binary, shell=shell)
+        },
+    }
+
+
+def handle_gemini_cli_hook(
+    payload: Mapping[str, Any],
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    shell: str | None = None,
+    skip_proxies: bool | None = None,
+) -> dict[str, Any]:
+    """Handle Gemini CLI ``BeforeTool`` hook payloads for ``run_shell_command``."""
+    event = str(payload.get("hook_event_name", "BeforeTool"))
+    if event and event != "BeforeTool":
+        return {}
+
+    tool_name = str(payload.get("tool_name", ""))
+    if tool_name and tool_name != "run_shell_command":
+        return {}
+
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, Mapping):
+        return {}
+
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not should_wrap_command(
+        command, skip_proxies=skip_proxies
+    ):
+        return {}
+
+    updated_input = dict(tool_input)
+    updated_input["command"] = wrap_shell_command(
+        command, mode=mode, binary=binary, shell=shell
+    )
+    return {
+        "hookSpecificOutput": {
+            "tool_input": updated_input,
+        }
+    }
+
+
 def handle_hook_payload(
     platform: str,
     payload: Mapping[str, Any],
@@ -388,20 +524,38 @@ def handle_hook_payload(
     binary: str = "token-cutter",
     decision: str = "allow",
     shell: str | None = None,
+    skip_proxies: bool | None = None,
 ) -> dict[str, Any]:
     """Dispatch a hook JSON payload to the requested platform adapter."""
     resolved = normalize_platform(platform)
     if resolved == "antigravity":
         return handle_antigravity_hook(
-            payload, mode=mode, binary=binary, decision=decision, shell=shell
+            payload,
+            mode=mode,
+            binary=binary,
+            decision=decision,
+            shell=shell,
+            skip_proxies=skip_proxies,
         )
     if resolved == "claude-code":
-        return handle_claude_code_hook(payload, mode=mode, binary=binary, shell=shell)
+        return handle_claude_code_hook(
+            payload, mode=mode, binary=binary, shell=shell, skip_proxies=skip_proxies
+        )
     if resolved == "copilot":
-        return handle_copilot_hook(payload, mode=mode, binary=binary, shell=shell)
+        return handle_copilot_hook(
+            payload, mode=mode, binary=binary, shell=shell, skip_proxies=skip_proxies
+        )
+    if resolved == "cursor":
+        return handle_cursor_hook(
+            payload, mode=mode, binary=binary, shell=shell, skip_proxies=skip_proxies
+        )
+    if resolved == "gemini-cli":
+        return handle_gemini_cli_hook(
+            payload, mode=mode, binary=binary, shell=shell, skip_proxies=skip_proxies
+        )
     raise ValueError(
-        f"Platform {resolved!r} uses a native TypeScript plugin rather than a stdin/stdout hook. "
-        "Install it with: token-cutter init opencode"
+        f"Platform {resolved!r} uses a rules/plugin file rather than a stdin/stdout hook. "
+        f"Install it with: token-cutter init {resolved}"
     )
 
 
@@ -435,13 +589,35 @@ def render_antigravity_plugin_json() -> dict[str, Any]:
     }
 
 
+def _hook_cmd(
+    platform: str,
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    skip_proxies: bool = False,
+) -> str:
+    resolved_mode = Mode.coerce(mode).value
+    parts = [
+        shlex.quote(binary),
+        "hook",
+        platform,
+        "-m",
+        resolved_mode,
+        "--binary",
+        shlex.quote(binary),
+    ]
+    if skip_proxies:
+        parts.append("--skip-proxies")
+    return " ".join(parts)
+
+
 def render_antigravity_hooks_json(
     *,
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str = "token-cutter",
+    skip_proxies: bool = False,
 ) -> dict[str, Any]:
-    resolved_mode = Mode.coerce(mode).value
-    cmd = f"{shlex.quote(binary)} hook antigravity -m {resolved_mode} --binary {shlex.quote(binary)}"
+    cmd = _hook_cmd("antigravity", mode=mode, binary=binary, skip_proxies=skip_proxies)
     return {
         "token-cutter": {
             "PreToolUse": [
@@ -477,9 +653,9 @@ def render_claude_hooks_json(
     *,
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str = "token-cutter",
+    skip_proxies: bool = False,
 ) -> dict[str, Any]:
-    resolved_mode = Mode.coerce(mode).value
-    cmd = f"{shlex.quote(binary)} hook claude-code -m {resolved_mode} --binary {shlex.quote(binary)}"
+    cmd = _hook_cmd("claude-code", mode=mode, binary=binary, skip_proxies=skip_proxies)
     return {
         "hooks": {
             "PreToolUse": [
@@ -502,9 +678,9 @@ def render_copilot_hooks_json(
     *,
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str = "token-cutter",
+    skip_proxies: bool = False,
 ) -> dict[str, Any]:
-    resolved_mode = Mode.coerce(mode).value
-    cmd = f"{shlex.quote(binary)} hook copilot -m {resolved_mode} --binary {shlex.quote(binary)}"
+    cmd = _hook_cmd("copilot", mode=mode, binary=binary, skip_proxies=skip_proxies)
     return {
         "version": 1,
         "hooks": {
@@ -519,14 +695,77 @@ def render_copilot_hooks_json(
     }
 
 
-def render_copilot_instructions_md(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
+def render_cursor_hooks_json(
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    skip_proxies: bool = False,
+) -> dict[str, Any]:
+    cmd = _hook_cmd("cursor", mode=mode, binary=binary, skip_proxies=skip_proxies)
+    return {
+        "version": 1,
+        "hooks": {
+            "beforeShellExecution": [
+                {
+                    "command": cmd,
+                    "timeout": 10,
+                }
+            ]
+        },
+    }
+
+
+def render_gemini_cli_hooks_json(
+    *,
+    mode: Mode | str = Mode.CODE_SAFE,
+    binary: str = "token-cutter",
+    skip_proxies: bool = False,
+) -> dict[str, Any]:
+    cmd = _hook_cmd("gemini-cli", mode=mode, binary=binary, skip_proxies=skip_proxies)
+    return {
+        "hooks": {
+            "BeforeTool": [
+                {
+                    "matcher": "run_shell_command",
+                    "hooks": [
+                        {
+                            "name": "token-cutter",
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 10000,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
+
+def render_agent_instructions_md(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
     resolved_mode = Mode.coerce(mode).value
     return (
         "# Token Cutter Instructions\n\n"
         "When running verbose shell commands (such as test suites, diffs, or logs), "
         f"wrap them with `token-cutter exec -m {resolved_mode} -- <command>` so redundant "
         "whitespace and ANSI escape codes are stripped before entering context.\n"
+        "If another CLI token proxy (such as `rtk`) is installed, `token-cutter` composes "
+        "cleanly with it (e.g. `token-cutter exec -- rtk git diff`).\n"
     )
+
+
+def render_cursor_rule_mdc(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
+    body = render_agent_instructions_md(mode=mode)
+    return (
+        "---\n"
+        "description: Strip redundant whitespace and ANSI codes from verbose command output with token-cutter\n"
+        "alwaysApply: true\n"
+        "---\n\n"
+        f"{body}"
+    )
+
+
+def render_copilot_instructions_md(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
+    return render_agent_instructions_md(mode=mode)
 
 
 def render_opencode_plugin_ts(*, mode: Mode | str = Mode.CODE_SAFE) -> str:
@@ -659,6 +898,7 @@ def _merge_claude_settings(
     *,
     mode: Mode | str,
     binary: str,
+    skip_proxies: bool,
     dry_run: bool,
 ) -> dict[str, Any]:
     existing: dict[str, Any] = {}
@@ -677,7 +917,9 @@ def _merge_claude_settings(
         pre_list = []
         hooks_section["PreToolUse"] = pre_list
 
-    desired_entry = render_claude_hooks_json(mode=mode, binary=binary)["hooks"]["PreToolUse"][0]
+    desired_entry = render_claude_hooks_json(
+        mode=mode, binary=binary, skip_proxies=skip_proxies
+    )["hooks"]["PreToolUse"][0]
 
     # Replace any previous token-cutter Bash hook entry to stay idempotent
     filtered = [
@@ -698,12 +940,128 @@ def _merge_claude_settings(
     return existing
 
 
+def _merge_cursor_hooks(
+    hooks_path: Path,
+    *,
+    mode: Mode | str,
+    binary: str,
+    skip_proxies: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if hooks_path.is_file():
+        loaded = json.loads(hooks_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+
+    existing.setdefault("version", 1)
+    hooks_section = existing.setdefault("hooks", {})
+    if not isinstance(hooks_section, dict):
+        hooks_section = {}
+        existing["hooks"] = hooks_section
+
+    before_list = hooks_section.setdefault("beforeShellExecution", [])
+    if not isinstance(before_list, list):
+        before_list = []
+        hooks_section["beforeShellExecution"] = before_list
+
+    desired_entry = render_cursor_hooks_json(
+        mode=mode, binary=binary, skip_proxies=skip_proxies
+    )["hooks"]["beforeShellExecution"][0]
+
+    filtered = [
+        entry
+        for entry in before_list
+        if not (
+            isinstance(entry, dict)
+            and "token-cutter" in str(entry.get("command", ""))
+        )
+    ]
+    filtered.append(desired_entry)
+    hooks_section["beforeShellExecution"] = filtered
+
+    _write_json(hooks_path, existing, dry_run=dry_run)
+    return existing
+
+
+def _merge_gemini_cli_settings(
+    settings_path: Path,
+    *,
+    mode: Mode | str,
+    binary: str,
+    skip_proxies: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if settings_path.is_file():
+        loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+
+    hooks_section = existing.setdefault("hooks", {})
+    if not isinstance(hooks_section, dict):
+        hooks_section = {}
+        existing["hooks"] = hooks_section
+
+    before_list = hooks_section.setdefault("BeforeTool", [])
+    if not isinstance(before_list, list):
+        before_list = []
+        hooks_section["BeforeTool"] = before_list
+
+    desired_entry = render_gemini_cli_hooks_json(
+        mode=mode, binary=binary, skip_proxies=skip_proxies
+    )["hooks"]["BeforeTool"][0]
+
+    filtered = [
+        entry
+        for entry in before_list
+        if not (
+            isinstance(entry, dict)
+            and any(
+                isinstance(h, dict) and "token-cutter" in str(h.get("command", ""))
+                for h in entry.get("hooks", [])
+            )
+        )
+    ]
+    filtered.append(desired_entry)
+    hooks_section["BeforeTool"] = filtered
+
+    _write_json(settings_path, existing, dry_run=dry_run)
+    return existing
+
+
+def _merge_markdown_section(
+    path: Path,
+    section_body: str,
+    *,
+    dry_run: bool,
+) -> str:
+    block = f"{_SECTION_START}\n{section_body.rstrip()}\n{_SECTION_END}\n"
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8")
+        pattern = re.compile(
+            re.escape(_SECTION_START) + r".*?" + re.escape(_SECTION_END) + r"\n?",
+            re.DOTALL,
+        )
+        if pattern.search(existing):
+            updated = pattern.sub(block, existing, count=1)
+        else:
+            sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
+            updated = existing + sep + block
+    else:
+        updated = block
+
+    _write_text(path, updated, dry_run=dry_run)
+    return updated
+
+
 def install_integration(
     platform: str,
     *,
     scope: str = "project",
     mode: Mode | str = Mode.CODE_SAFE,
     binary: str | None = None,
+    skip_proxies: bool = False,
     project_root: str | Path | None = None,
     home_dir: str | Path | None = None,
     dry_run: bool = False,
@@ -729,7 +1087,9 @@ def install_integration(
         _write_json(plugin_path, render_antigravity_plugin_json(), dry_run=dry_run)
         _write_json(
             hooks_path,
-            render_antigravity_hooks_json(mode=mode, binary=resolved_bin),
+            render_antigravity_hooks_json(
+                mode=mode, binary=resolved_bin, skip_proxies=skip_proxies
+            ),
             dry_run=dry_run,
         )
         written.extend([plugin_path, hooks_path])
@@ -744,9 +1104,101 @@ def install_integration(
             settings_path,
             mode=mode,
             binary=resolved_bin,
+            skip_proxies=skip_proxies,
             dry_run=dry_run,
         )
         written.append(settings_path)
+
+    elif resolved_platform == "cursor":
+        hooks_path = (
+            home / ".cursor" / "hooks.json"
+            if scope == "global"
+            else root / ".cursor" / "hooks.json"
+        )
+        _merge_cursor_hooks(
+            hooks_path,
+            mode=mode,
+            binary=resolved_bin,
+            skip_proxies=skip_proxies,
+            dry_run=dry_run,
+        )
+        written.append(hooks_path)
+        if scope == "project":
+            rule_path = root / ".cursor" / "rules" / "token-cutter.mdc"
+            _write_text(rule_path, render_cursor_rule_mdc(mode=mode), dry_run=dry_run)
+            written.append(rule_path)
+
+    elif resolved_platform == "gemini-cli":
+        settings_path = (
+            home / ".gemini" / "settings.json"
+            if scope == "global"
+            else root / ".gemini" / "settings.json"
+        )
+        _merge_gemini_cli_settings(
+            settings_path,
+            mode=mode,
+            binary=resolved_bin,
+            skip_proxies=skip_proxies,
+            dry_run=dry_run,
+        )
+        written.append(settings_path)
+
+    elif resolved_platform == "codex":
+        agents_md = (
+            home / ".codex" / "AGENTS.md"
+            if scope == "global"
+            else root / "AGENTS.md"
+        )
+        _merge_markdown_section(
+            agents_md,
+            render_agent_instructions_md(mode=mode),
+            dry_run=dry_run,
+        )
+        written.append(agents_md)
+
+    elif resolved_platform == "windsurf":
+        if scope == "global":
+            rules_path = home / ".codeium" / "windsurf" / "memories" / "global_rules.md"
+            _merge_markdown_section(
+                rules_path,
+                render_agent_instructions_md(mode=mode),
+                dry_run=dry_run,
+            )
+            written.append(rules_path)
+        else:
+            rules_path = root / ".windsurf" / "rules" / "token-cutter.md"
+            _write_text(
+                rules_path,
+                render_agent_instructions_md(mode=mode),
+                dry_run=dry_run,
+            )
+            written.append(rules_path)
+
+    elif resolved_platform == "cline":
+        rules_path = (
+            home / "Documents" / "Cline" / "Rules" / "token-cutter.md"
+            if scope == "global"
+            else root / ".clinerules" / "token-cutter.md"
+        )
+        _write_text(
+            rules_path,
+            render_agent_instructions_md(mode=mode),
+            dry_run=dry_run,
+        )
+        written.append(rules_path)
+
+    elif resolved_platform == "roo-code":
+        rules_path = (
+            home / ".roo" / "rules" / "token-cutter.md"
+            if scope == "global"
+            else root / ".roo" / "rules" / "token-cutter.md"
+        )
+        _write_text(
+            rules_path,
+            render_agent_instructions_md(mode=mode),
+            dry_run=dry_run,
+        )
+        written.append(rules_path)
 
     elif resolved_platform == "opencode":
         plugin_path = (
@@ -762,7 +1214,9 @@ def install_integration(
             hooks_path = home / ".copilot" / "hooks" / "token-cutter.json"
             _write_json(
                 hooks_path,
-                render_copilot_hooks_json(mode=mode, binary=resolved_bin),
+                render_copilot_hooks_json(
+                    mode=mode, binary=resolved_bin, skip_proxies=skip_proxies
+                ),
                 dry_run=dry_run,
             )
             written.append(hooks_path)
@@ -771,7 +1225,9 @@ def install_integration(
             instr_path = root / ".github" / "instructions" / "token-cutter.instructions.md"
             _write_json(
                 hooks_path,
-                render_copilot_hooks_json(mode=mode, binary=resolved_bin),
+                render_copilot_hooks_json(
+                    mode=mode, binary=resolved_bin, skip_proxies=skip_proxies
+                ),
                 dry_run=dry_run,
             )
             _write_text(
