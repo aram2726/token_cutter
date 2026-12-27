@@ -164,6 +164,12 @@ def _build_main_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        default=False,
+        help="Update token-cutter by pulling the latest changes from git.",
+    )
     _add_config_arguments(parser, default_strip_ansi=False)
     parser.add_argument(
         "-i",
@@ -536,6 +542,48 @@ def _run_init(argv: Sequence[str]) -> int:
     return 0
 
 
+def _find_git_repo_root(start: Path | None = None) -> Path | None:
+    """Walk upward from the package directory to locate the git repository root."""
+    current = (start or Path(__file__).resolve().parent).resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _run_update(repo_root: Path | None = None) -> int:
+    """Pull the latest changes for token-cutter from its git repository."""
+    root = repo_root if repo_root is not None else _find_git_repo_root()
+    if root is None:
+        sys.stderr.write(
+            "token-cutter: cannot auto-update because no git repository was found. "
+            "Reinstall from git with: pip install -e .\n"
+        )
+        return 1
+
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        sys.stderr.write("token-cutter: git is not installed or not on PATH.\n")
+        return 1
+
+    proc = subprocess.run(
+        [git_bin, "-C", str(root), "pull", "--ff-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        if not proc.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        if not proc.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+    return proc.returncode
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``token-cutter`` CLI."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -545,9 +593,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_hook(raw_argv[1:])
     if raw_argv and raw_argv[0] == "init":
         return _run_init(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "update":
+        return _run_update()
 
     parser = _build_main_parser()
     args = parser.parse_args(raw_argv)
+
+    if args.update:
+        return _run_update()
 
     try:
         cfg = _config_from_args(args)

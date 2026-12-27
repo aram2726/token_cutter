@@ -442,6 +442,7 @@ You can also invoke the CLI via `python -m token_cutter`.
 | `-i, --in-place` | Modify input files in place |
 | `--json-messages` | Compact JSON message lists or `{"messages": [...]}` objects |
 | `--stats` | Print character and estimated token savings to `stderr` |
+| `--update` / `update` | Pull the latest `token-cutter` updates from git (`git pull --ff-only`) |
 | `exec -- <cmd...>` | Execute a shell command and compact its `stdout`/`stderr` |
 | `hook <platform>` | Process an agent hook JSON payload on `stdin` (`antigravity`, `claude-code`, `copilot`) |
 | `init <platform\|all>` | Install automatic plugin/hook config (`--scope project\|global`, `--dry-run`) |

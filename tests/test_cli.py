@@ -99,6 +99,30 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("PNG\x00\x01  raw  ", out)
 
+    def test_update_flag_pulls_from_git(self) -> None:
+        fake_proc = type(
+            "FakeProc",
+            (),
+            {"returncode": 0, "stdout": "Already up to date.\n", "stderr": ""},
+        )()
+        with (
+            patch("token_cutter.cli.shutil.which", return_value="git"),
+            patch("token_cutter.cli.subprocess.run", return_value=fake_proc) as mock_run,
+        ):
+            code, out, err = self._run_cli(["--update"])
+        self.assertEqual(code, 0)
+        self.assertIn("Already up to date.", out)
+        self.assertEqual(err, "")
+        cmd = mock_run.call_args[0][0]
+        self.assertEqual(cmd[0], "git")
+        self.assertEqual(cmd[-2:], ["pull", "--ff-only"])
+
+    def test_update_without_git_repo_returns_error(self) -> None:
+        with patch("token_cutter.cli._find_git_repo_root", return_value=None):
+            code, _, err = self._run_cli(["--update"])
+        self.assertEqual(code, 1)
+        self.assertIn("no git repository was found", err)
+
 
 if __name__ == "__main__":
     unittest.main()
