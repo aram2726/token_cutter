@@ -32,7 +32,7 @@ def _add_config_arguments(
     parser.add_argument(
         "-m",
         "--mode",
-        choices=[Mode.CODE_SAFE.value, Mode.AGGRESSIVE.value],
+        choices=[Mode.CODE_SAFE.value, Mode.MARKDOWN.value, Mode.AGGRESSIVE.value],
         default=Mode.CODE_SAFE.value,
         help="Compaction mode preset (default: %(default)s).",
     )
@@ -59,6 +59,12 @@ def _add_config_arguments(
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Protect Markdown fenced code blocks from aggressive compaction.",
+    )
+    parser.add_argument(
+        "--preserve-markdown-breaks",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Preserve CommonMark two-space hard line breaks ('  \\n') outside code fences.",
     )
     parser.add_argument(
         "--collapse-newlines",
@@ -122,6 +128,8 @@ def _config_from_args(args: argparse.Namespace) -> CutConfig:
         overrides["preserve_indentation"] = args.preserve_indent
     if args.preserve_code_blocks is not None:
         overrides["preserve_code_blocks"] = args.preserve_code_blocks
+    if args.preserve_markdown_breaks is not None:
+        overrides["preserve_markdown_breaks"] = args.preserve_markdown_breaks
     return replace(cfg, **overrides)  # type: ignore[arg-type]
 
 
@@ -183,6 +191,12 @@ def _build_main_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Treat input as a JSON array of LLM chat messages (or object with 'messages').",
+    )
+    parser.add_argument(
+        "--tool-only",
+        action="store_true",
+        default=False,
+        help="With --json-messages, compact only tool outputs and leave user/system/assistant messages untouched.",
     )
     parser.add_argument(
         "files",
@@ -385,7 +399,7 @@ def _build_hook_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-m",
         "--mode",
-        choices=[Mode.CODE_SAFE.value, Mode.AGGRESSIVE.value],
+        choices=[Mode.CODE_SAFE.value, Mode.MARKDOWN.value, Mode.AGGRESSIVE.value],
         default=Mode.CODE_SAFE.value,
         help="Compaction mode for wrapped commands/outputs (default: %(default)s).",
     )
@@ -476,7 +490,7 @@ def _build_init_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-m",
         "--mode",
-        choices=[Mode.CODE_SAFE.value, Mode.AGGRESSIVE.value],
+        choices=[Mode.CODE_SAFE.value, Mode.MARKDOWN.value, Mode.AGGRESSIVE.value],
         default=Mode.CODE_SAFE.value,
         help="Default compaction mode configured in the hook/plugin (default: %(default)s).",
     )
@@ -607,7 +621,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    plugin = TokenCutterPlugin(config=cfg, tool_output_config=cfg)
+    compact_non_tool = not bool(args.tool_only)
+    plugin = TokenCutterPlugin(
+        config=cfg,
+        tool_output_config=cfg,
+        compact_user_messages=compact_non_tool,
+        compact_system_messages=compact_non_tool,
+        compact_assistant_messages=compact_non_tool,
+    )
 
     if args.in_place and (not args.files or args.files == ["-"]):
         parser.error("--in-place requires one or more file paths.")

@@ -96,7 +96,9 @@ class TokenCutterPlugin:
         prompt_config: CutConfig | None = None,
         tool_output_config: CutConfig | None = None,
         enabled: bool = True,
-        compact_system_messages: bool = True,
+        compact_user_messages: bool = False,
+        compact_system_messages: bool = False,
+        compact_assistant_messages: bool = False,
         compact_tool_messages: bool = True,
         token_counter: TokenCounter = estimate_tokens,
     ) -> None:
@@ -111,7 +113,9 @@ class TokenCutterPlugin:
             else replace(base, strip_ansi=True)
         )
         self.enabled: bool = enabled
+        self.compact_user_messages: bool = compact_user_messages
         self.compact_system_messages: bool = compact_system_messages
+        self.compact_assistant_messages: bool = compact_assistant_messages
         self.compact_tool_messages: bool = compact_tool_messages
         self.token_counter: TokenCounter = token_counter
         self.stats: SessionStats = SessionStats()
@@ -191,9 +195,25 @@ class TokenCutterPlugin:
             return {k: self._compact_value(v, cfg) for k, v in value.items()}
         return value
 
-    def _compact_content_block(self, block: Any, cfg: CutConfig) -> Any:
+    def _should_compact_role(self, role: str) -> bool:
+        normalized = role.lower()
+        if normalized == "tool":
+            return self.compact_tool_messages
+        if normalized in ("system", "developer"):
+            return self.compact_system_messages
+        if normalized in ("assistant", "model"):
+            return self.compact_assistant_messages
+        return self.compact_user_messages
+
+    def _compact_content_block(
+        self,
+        block: Any,
+        cfg: CutConfig,
+        *,
+        compact_text: bool = True,
+    ) -> Any:
         if isinstance(block, str):
-            return self._apply(block, cfg)
+            return self._apply(block, cfg) if compact_text else block
         if not isinstance(block, Mapping):
             return block
 
@@ -204,17 +224,23 @@ class TokenCutterPlugin:
             block_type in _TEXT_BLOCK_TYPES
             and isinstance(new_block.get("text"), str)
         ):
-            new_block["text"] = self._apply(new_block["text"], cfg)
+            if compact_text:
+                new_block["text"] = self._apply(new_block["text"], cfg)
         elif block_type is None and isinstance(new_block.get("text"), str):
             # Gemini-style part dict: {"text": "..."}
-            new_block["text"] = self._apply(new_block["text"], cfg)
-        elif block_type == "tool_result" and "content" in new_block:
+            if compact_text:
+                new_block["text"] = self._apply(new_block["text"], cfg)
+        elif (
+            block_type == "tool_result"
+            and "content" in new_block
+            and self.compact_tool_messages
+        ):
             tool_cfg = self.tool_output_config
             if isinstance(new_block["content"], str):
                 new_block["content"] = self._apply(new_block["content"], tool_cfg)
             elif isinstance(new_block["content"], list):
                 new_block["content"] = [
-                    self._compact_content_block(item, tool_cfg)
+                    self._compact_content_block(item, tool_cfg, compact_text=True)
                     for item in new_block["content"]
                 ]
         return new_block
@@ -223,7 +249,13 @@ class TokenCutterPlugin:
         self,
         messages: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Compact a list of OpenAI, Anthropic, LiteLLM, or Gemini message dicts."""
+        """Compact a list of OpenAI, Anthropic, LiteLLM, or Gemini message dicts.
+
+        By default, only tool messages and ``tool_result`` blocks are compacted so
+        user, system, and assistant inputs are never mutated silently under the hood.
+        Set ``compact_user_messages``, ``compact_system_messages``, or
+        ``compact_assistant_messages`` to ``True`` to opt in.
+        """
         result: list[dict[str, Any]] = []
         for message in messages:
             msg = dict(message)
@@ -232,28 +264,25 @@ class TokenCutterPlugin:
                 continue
 
             role = str(msg.get("role", "")).lower()
-            if role in ("system", "developer") and not self.compact_system_messages:
-                result.append(msg)
-                continue
-            if role == "tool" and not self.compact_tool_messages:
-                result.append(msg)
-                continue
-
+            compact_text = self._should_compact_role(role)
             cfg = self.tool_output_config if role == "tool" else self.prompt_config
 
             if "content" in msg:
                 content = msg["content"]
                 if isinstance(content, str):
-                    msg["content"] = self._apply(content, cfg)
+                    if compact_text:
+                        msg["content"] = self._apply(content, cfg)
                 elif isinstance(content, list):
                     msg["content"] = [
-                        self._compact_content_block(block, cfg)
+                        self._compact_content_block(
+                            block, cfg, compact_text=compact_text
+                        )
                         for block in content
                     ]
 
             if "parts" in msg and isinstance(msg["parts"], list):
                 msg["parts"] = [
-                    self._compact_content_block(part, cfg)
+                    self._compact_content_block(part, cfg, compact_text=compact_text)
                     for part in msg["parts"]
                 ]
 
@@ -290,14 +319,15 @@ class TokenCutterPlugin:
         return decorator
 
     def compact_llm_kwargs(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        """Return a copy of LLM call kwargs with prompt/messages/system fields compacted."""
+        """Return a copy of LLM call kwargs with enabled fields compacted."""
         updated = dict(kwargs)
         if not self.enabled:
             return updated
 
-        for str_key in ("prompt", "input"):
-            if str_key in updated and isinstance(updated[str_key], str):
-                updated[str_key] = self.process_prompt(updated[str_key])
+        if self.compact_user_messages:
+            for str_key in ("prompt", "input"):
+                if str_key in updated and isinstance(updated[str_key], str):
+                    updated[str_key] = self.process_prompt(updated[str_key])
 
         if self.compact_system_messages:
             for sys_key in ("system", "system_instruction"):
@@ -309,11 +339,13 @@ class TokenCutterPlugin:
                 continue
             val = updated[msg_key]
             if isinstance(val, str):
-                updated[msg_key] = self.process_prompt(val)
+                if self.compact_user_messages:
+                    updated[msg_key] = self.process_prompt(val)
             elif isinstance(val, list) and all(isinstance(x, Mapping) for x in val):
                 updated[msg_key] = self.process_messages(val)
             elif isinstance(val, list) and all(isinstance(x, str) for x in val):
-                updated[msg_key] = [self.process_prompt(x) for x in val]
+                if self.compact_user_messages:
+                    updated[msg_key] = [self.process_prompt(x) for x in val]
 
         return updated
 
@@ -377,6 +409,8 @@ class TokenCutterPlugin:
                 if not isinstance(parts, list):
                     continue
                 role = str(getattr(content, "role", "")).lower()
+                if not self._should_compact_role(role):
+                    continue
                 cfg = self.tool_output_config if role == "tool" else self.prompt_config
                 for part in parts:
                     text = getattr(part, "text", None)

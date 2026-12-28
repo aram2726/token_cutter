@@ -40,6 +40,13 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(out, "hello world\nagain\n")
         self.assertEqual(err, "")
 
+    def test_stdin_markdown_mode(self) -> None:
+        raw = "Line 1   \nLine 2\n\n\n\nPara 2 \n"
+        code, out, err = self._run_cli(["-m", "markdown"], stdin_text=raw)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "Line 1  \nLine 2\n\nPara 2\n")
+        self.assertEqual(err, "")
+
     def test_file_and_in_place(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             file_path = Path(tmpdir) / "doc.txt"
@@ -64,6 +71,7 @@ class TestCLI(unittest.TestCase):
             "model": "example",
             "messages": [
                 {"role": "user", "content": "  Hello    LLM  \n\n\n  please   help  "},
+                {"role": "tool", "content": "\x1b[32m  tool   out  \x1b[0m\n\n\n  end  "},
             ],
         }
         code, out, err = self._run_cli(
@@ -74,6 +82,19 @@ class TestCLI(unittest.TestCase):
         parsed = json.loads(out)
         self.assertEqual(parsed["messages"][0]["content"], "Hello LLM\nplease help")
         self.assertIn("[token-cutter]", err)
+
+        # --tool-only leaves user/system messages untouched
+        code_tool, out_tool, _ = self._run_cli(
+            ["-m", "aggressive", "--strip-ansi", "--json-messages", "--tool-only"],
+            stdin_text=json.dumps(payload),
+        )
+        self.assertEqual(code_tool, 0)
+        parsed_tool = json.loads(out_tool)
+        self.assertEqual(
+            parsed_tool["messages"][0]["content"],
+            "  Hello    LLM  \n\n\n  please   help  ",
+        )
+        self.assertEqual(parsed_tool["messages"][1]["content"], "tool out\nend")
 
     def test_exec_subcommand_compacts_output_and_preserves_exit_code(self) -> None:
         script = (

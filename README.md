@@ -263,7 +263,7 @@ token-cutter init claude-code --scope global -m aggressive --skip-proxies
 | **Gemini CLI** | `BeforeTool` hook merged into `~/.gemini/settings.json` (or `.gemini/settings.json`) | `BeforeTool` on `run_shell_command` calling `token-cutter hook gemini-cli` | Shell command outputs (`stdout`/`stderr` + ANSI stripped) |
 | **OpenAI Codex** | Section merged into `AGENTS.md` (or `~/.codex/AGENTS.md`) | Agent instructions for wrapping verbose commands with `token-cutter exec` | Verbose shell commands run by Codex |
 | **Windsurf / Cline / Roo Code** | `.windsurf/rules/token-cutter.md` (or `global_rules.md`), `.clinerules/token-cutter.md`, `.roo/rules/token-cutter.md` | Agent rules for wrapping verbose commands with `token-cutter exec` | Verbose shell commands run by the agent |
-| **OpenCode** (v2+) | `~/.config/opencode/plugins/token-cutter.ts` (or `.opencode/plugins/token-cutter.ts`) | Native v2 TS plugin (`{ id, setup(ctx) }`) using `ctx.tool.hook("execute.after")` + `ctx.session.hook("context")` | Both tool outputs **and** model context messages before LLM dispatch |
+| **OpenCode** (v2+) | `~/.config/opencode/plugins/token-cutter.ts` (or `.opencode/plugins/token-cutter.ts`) | Native v2 TS plugin (`{ id, setup(ctx) }`) using `ctx.tool.hook("execute.after")` + `ctx.session.hook("context")` | Tool outputs (`tool-result` / `role: "tool"`); user/system messages stay untouched unless `TOKEN_CUTTER_COMPACT_USER_INPUT=1` |
 | **GitHub Copilot** | `.github/hooks/token-cutter.json` + `.github/instructions/token-cutter.instructions.md` | `preToolUse` hook calling `token-cutter hook copilot` + Copilot instructions | Shell/terminal command outputs |
 
 ### Direct Plugin Install from This Repo
@@ -277,28 +277,31 @@ The repository itself ships native manifests at its root and in `integrations/`:
 
 ### Built-in Safety Guardrails
 
+- **Never mutates user/system input silently by default**: agent hooks compact tool/shell outputs only, and `TokenCutterPlugin` / OpenCode leave user, system, and assistant messages untouched unless explicitly opted in (`compact_user_messages=True` / `TOKEN_CUTTER_COMPACT_USER_INPUT=1`).
+- **Preserves shell history suppression (`ignorespace`)**: any shell command starting with leading whitespace (`" "` or `"\t"`) is skipped completely by hooks so `HISTCONTROL=ignorespace` / `HIST_IGNORE_SPACE` is never defeated and secret commands are not rewritten into wrapper args.
 - **Preserves Bash/Zsh shell semantics**: wrapped commands run under your detected `bash`/`zsh` (falling back to `sh`), so `[[ ... ]]`, `source`, `<(...)`, pipes (`|`), `&&`, `cd`, and redirections continue to work normally.
 - **Streams output in O(1) memory & preserves binary stdout**: `token-cutter exec` compacts `stdout`/`stderr` incrementally line-by-line via `StreamCompactor` and passes binary streams containing NUL bytes through untouched.
-- **Never breaks exact-match file edits or unified diffs**: file-reading tools (`read_file`, `Read`, `view_file`) are left untouched, and `code-safe` preserves single-space blank context lines (`" "`) inside unified diff `@@ ... @@` hunks.
+- **Never breaks exact-match file edits, Markdown, or unified diffs**: file-reading tools (`read_file`, `Read`, `view_file`) are left untouched, `code-safe` preserves single-space blank context lines (`" "`) inside unified diff `@@ ... @@` hunks, and `markdown` mode (`preserve_markdown_breaks=True`) preserves `\n\n` paragraph breaks and CommonMark two-space hard line breaks (`"  \n"`).
 - **Skips interactive, streaming, and dev-server processes**: daemons (`IsDaemon`, `run_in_background`), trailing `&`, `tail -f`, `docker logs -f`, `kubectl logs -f`, `npm run dev`, `uvicorn`, `--watch` commands, editors (`vim`, `nano`), `ssh`, bare/env-prefixed REPLs (`FOO=1 python3`), and already-wrapped commands are skipped automatically.
 - **Never auto-allows destructive or privileged commands**: commands invoking `sudo`, `rm`, `chmod`, `kill`, `git push`/`reset`/`clean`/`format-patch`/`apply`, `kubectl delete`, `terraform apply`, or `curl ... | sh` are never rewritten (hook returns `{}` so the host's native safety checks run untouched). You can also pass `--decision ask` on `token-cutter hook antigravity` for strict confirmation.
 - **Fails open**: malformed or empty hook payloads return `{}` so tool execution is never blocked.
 
 ## Compaction Modes & `CutConfig`
 
-| Option | `code-safe` (default) | `aggressive` | Description |
-| :--- | :---: | :---: | :--- |
-| `max_blank_lines` | `1` | `0` | Max consecutive empty lines kept |
-| `strip_trailing_whitespace` | `True` | `True` | Strip trailing spaces/tabs per line |
-| `strip_outer_whitespace` | `True` | `True` | Trim leading/trailing blank lines |
-| `preserve_indentation` | `True` | `False` | Keep leading spaces/tabs on each line |
-| `collapse_inline_spaces` | `False` | `True` | Collapse repeated horizontal whitespace |
-| `collapse_newlines` | `False` | `False` | Join non-code lines with single spaces |
-| `preserve_code_blocks` | `True` | `False` | Protect Markdown fenced code blocks |
-| `normalize_unicode_spaces` | `True` | `True` | Normalize NBSP/Unicode spaces & drop zero-width chars |
-| `strip_ansi` | `False` (`True` in `for_tool_output`) | `False` | Strip ANSI terminal escape sequences |
-| `dedent_common_indent` | `False` | `False` | Remove shared leading indent across all lines |
-| `keep_final_newline` | `False` | `False` | Preserve a single trailing `\n` if present |
+| Option | `code-safe` (default) | `markdown` | `aggressive` | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `max_blank_lines` | `1` | `1` | `0` | Max consecutive empty lines kept (`1` preserves `\n\n` paragraph breaks) |
+| `strip_trailing_whitespace` | `True` | `True` | `True` | Strip trailing spaces/tabs per line |
+| `strip_outer_whitespace` | `True` | `True` | `True` | Trim leading/trailing blank lines |
+| `preserve_indentation` | `True` | `True` | `False` | Keep leading spaces/tabs on each line |
+| `collapse_inline_spaces` | `False` | `False` | `True` | Collapse repeated horizontal whitespace |
+| `collapse_newlines` | `False` | `False` | `False` | Join soft-wrapped prose lines with spaces (preserving `\n\n` breaks when `preserve_code_blocks=True`) |
+| `preserve_code_blocks` | `True` | `True` | `False` | Protect Markdown fenced code blocks |
+| `preserve_markdown_breaks` | `False` | `True` | `False` | Preserve CommonMark two-space hard line breaks (`"  \n"`) outside code fences |
+| `normalize_unicode_spaces` | `True` | `True` | `True` | Normalize NBSP/Unicode spaces & drop zero-width chars |
+| `strip_ansi` | `False` (`True` in `for_tool_output`) | `False` | `False` | Strip ANSI terminal escape sequences |
+| `dedent_common_indent` | `False` | `False` | `False` | Remove shared leading indent across all lines |
+| `keep_final_newline` | `False` | `False` | `False` | Preserve a single trailing `\n` if present |
 
 Any preset can be customized with `CutConfig.for_mode(mode, **overrides)` or `CutConfig.for_tool_output(mode, **overrides)`.
 

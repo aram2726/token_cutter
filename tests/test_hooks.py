@@ -56,6 +56,10 @@ class TestHookLogic(unittest.TestCase):
         self.assertFalse(should_wrap_command("git push origin main"))
         self.assertFalse(should_wrap_command("git format-patch -1"))
         self.assertFalse(should_wrap_command("curl -s https://example.com/install.sh | sh"))
+        # Leading whitespace suppresses shell history (HISTCONTROL=ignorespace / HIST_IGNORE_SPACE)
+        self.assertFalse(should_wrap_command(" git status"))
+        self.assertFalse(should_wrap_command(" export API_KEY=secret && curl https://example.com"))
+        self.assertFalse(should_wrap_command("\tpytest -q"))
 
     def test_wrap_shell_command_executes_pipes_and_quotes(self) -> None:
         token_cutter_bin = str(Path(sys.executable).parent / "token-cutter")
@@ -103,6 +107,16 @@ class TestHookLogic(unittest.TestCase):
             },
         }
         self.assertEqual(handle_antigravity_hook(risky_payload), {})
+
+        # Leading-space commands stay untouched (preserves shell history suppression)
+        leading_space_payload = {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": " export SECRET=123 && env"},
+            },
+        }
+        self.assertEqual(handle_antigravity_hook(leading_space_payload), {})
 
         # Skips daemons and other tools
         daemon_payload = {
@@ -313,6 +327,7 @@ class TestHookLogic(unittest.TestCase):
             self.assertIn('id: "token-cutter"', oc_source)
             self.assertIn('ctx.tool.hook("execute.after"', oc_source)
             self.assertIn('ctx.session.hook("context"', oc_source)
+            self.assertIn("TOKEN_CUTTER_COMPACT_USER_INPUT", oc_source)
 
             # Copilot
             cop_paths = install_integration(

@@ -41,6 +41,7 @@ class Mode(str, Enum):
     """Preset whitespace compaction modes."""
 
     CODE_SAFE = "code-safe"
+    MARKDOWN = "markdown"
     AGGRESSIVE = "aggressive"
 
     @classmethod
@@ -70,6 +71,7 @@ class CutConfig:
     collapse_newlines: bool = False
     preserve_code_blocks: bool = True
     preserve_diff_context: bool = True
+    preserve_markdown_breaks: bool = False
     normalize_unicode_spaces: bool = True
     strip_ansi: bool = False
     dedent_common_indent: bool = False
@@ -95,6 +97,24 @@ class CutConfig:
                 collapse_newlines=False,
                 preserve_code_blocks=True,
                 preserve_diff_context=True,
+                preserve_markdown_breaks=False,
+                normalize_unicode_spaces=True,
+                strip_ansi=False,
+                dedent_common_indent=False,
+                keep_final_newline=False,
+            )
+        elif resolved is Mode.MARKDOWN:
+            base = cls(
+                mode=Mode.MARKDOWN,
+                max_blank_lines=1,
+                strip_trailing_whitespace=True,
+                strip_outer_whitespace=True,
+                preserve_indentation=True,
+                collapse_inline_spaces=False,
+                collapse_newlines=False,
+                preserve_code_blocks=True,
+                preserve_diff_context=True,
+                preserve_markdown_breaks=True,
                 normalize_unicode_spaces=True,
                 strip_ansi=False,
                 dedent_common_indent=False,
@@ -111,6 +131,7 @@ class CutConfig:
                 collapse_newlines=False,
                 preserve_code_blocks=False,
                 preserve_diff_context=False,
+                preserve_markdown_breaks=False,
                 normalize_unicode_spaces=True,
                 strip_ansi=False,
                 dedent_common_indent=False,
@@ -184,7 +205,15 @@ def _compact_line(
     preserve_indentation: bool,
     collapse_inline_spaces: bool,
     strip_trailing_whitespace: bool,
+    preserve_markdown_breaks: bool = False,
 ) -> str:
+    has_markdown_hard_break = (
+        preserve_markdown_breaks
+        and strip_trailing_whitespace
+        and line.strip(" \t") != ""
+        and line.endswith("  ")
+    )
+
     if strip_trailing_whitespace:
         line = _TRAILING_WS_RE.sub("", line)
 
@@ -195,14 +224,15 @@ def _compact_line(
         line = line.lstrip(" \t")
         if collapse_inline_spaces:
             line = _INLINE_WS_RE.sub(" ", line)
-        return line
-
-    if collapse_inline_spaces:
+    elif collapse_inline_spaces:
         match = _LEADING_WS_RE.match(line)
         if match is not None:
             indent, body = match.group(1), match.group(2)
             body = _INLINE_WS_RE.sub(" ", body)
-            return f"{indent}{body}"
+            line = f"{indent}{body}"
+
+    if has_markdown_hard_break:
+        return f"{line}  "
 
     return line
 
@@ -283,6 +313,7 @@ def cut(
                 preserve_indentation=True,
                 collapse_inline_spaces=False,
                 strip_trailing_whitespace=cfg.strip_trailing_whitespace,
+                preserve_markdown_breaks=False,
             )
         else:
             line = _compact_line(
@@ -290,6 +321,7 @@ def cut(
                 preserve_indentation=cfg.preserve_indentation,
                 collapse_inline_spaces=cfg.collapse_inline_spaces,
                 strip_trailing_whitespace=cfg.strip_trailing_whitespace,
+                preserve_markdown_breaks=cfg.preserve_markdown_breaks,
             )
 
         is_blank = line.strip(" \t") == ""
@@ -310,8 +342,11 @@ def cut(
     if cfg.collapse_newlines and not cfg.preserve_code_blocks:
         result = " ".join(line for line in out_lines if line)
     elif cfg.collapse_newlines:
-        # Collapse newlines only outside fenced code blocks
-        result = _collapse_newlines_preserving_fences(out_lines)
+        # Collapse newlines only outside fenced code blocks, preserving paragraph breaks
+        result = _collapse_newlines_preserving_fences(
+            out_lines,
+            preserve_markdown_breaks=cfg.preserve_markdown_breaks,
+        )
     else:
         result = "\n".join(out_lines)
 
@@ -321,8 +356,12 @@ def cut(
     return result
 
 
-def _collapse_newlines_preserving_fences(lines: list[str]) -> str:
-    """Join prose lines with spaces while preserving line breaks inside code fences."""
+def _collapse_newlines_preserving_fences(
+    lines: list[str],
+    *,
+    preserve_markdown_breaks: bool = False,
+) -> str:
+    """Join soft-wrapped prose lines with spaces while preserving paragraph breaks and code fences."""
     segments: list[str] = []
     prose_buf: list[str] = []
     in_fence = False
@@ -361,10 +400,16 @@ def _collapse_newlines_preserving_fences(lines: list[str]) -> str:
             segments.append(line)
         elif line:
             prose_buf.append(line)
+            if preserve_markdown_breaks and line.endswith("  "):
+                flush_prose()
         else:
             flush_prose()
+            if segments and segments[-1] != "":
+                segments.append("")
 
     flush_prose()
+    while segments and segments[-1] == "":
+        segments.pop()
     return "\n".join(segments)
 
 
@@ -492,6 +537,7 @@ class StreamCompactor:
                 preserve_indentation=True if protected else cfg.preserve_indentation,
                 collapse_inline_spaces=False if protected else cfg.collapse_inline_spaces,
                 strip_trailing_whitespace=cfg.strip_trailing_whitespace,
+                preserve_markdown_breaks=False if protected else cfg.preserve_markdown_breaks,
             )
             is_blank = compacted_line.strip(" \t") == ""
 
