@@ -201,6 +201,69 @@ class TestCoreCompaction(unittest.TestCase):
         summary = compactor.to_result()
         self.assertGreater(summary.chars_saved, 0)
 
+    def test_markdown_mode_preserves_paragraphs_hard_breaks_and_indent(self) -> None:
+        src = (
+            "Paragraph 1 line 1 \n"
+            "Paragraph 1 hard break   \n"
+            "Paragraph 1 line 3\n"
+            "\n\n\n"
+            "Paragraph 2\n"
+            "\n"
+            "  - nested item  \n"
+            "    - deeper item\n"
+            "\n"
+            "```python\n"
+            "x = 1   \n"
+            "    y = 2  \n"
+            "```\n"
+        )
+        expected = (
+            "Paragraph 1 line 1\n"
+            "Paragraph 1 hard break  \n"
+            "Paragraph 1 line 3\n"
+            "\n"
+            "Paragraph 2\n"
+            "\n"
+            "  - nested item  \n"
+            "    - deeper item\n"
+            "\n"
+            "```python\n"
+            "x = 1\n"
+            "    y = 2\n"
+            "```"
+        )
+        self.assertEqual(cut(src, mode=Mode.MARKDOWN), expected)
+
+        # StreamCompactor matches cut() for Markdown hard breaks & paragraph breaks
+        compactor = StreamCompactor(mode=Mode.MARKDOWN)
+        streamed = (
+            "".join(compactor.feed_line(line) for line in src.splitlines(keepends=True))
+            + compactor.finish()
+        )
+        self.assertEqual(streamed, expected + "\n")
+
+    def test_markdown_hard_break_preserved_with_collapse_inline_and_newlines(self) -> None:
+        src = (
+            "Para 1   soft 1\n"
+            "Para 1   hard   \n"
+            "Para 1   after hard\n"
+            "\n\n\n"
+            "Para 2   line 1\n"
+            "Para 2   line 2\n"
+        )
+        cfg = CutConfig.for_mode(
+            Mode.MARKDOWN,
+            collapse_inline_spaces=True,
+            collapse_newlines=True,
+        )
+        expected = (
+            "Para 1 soft 1 Para 1 hard  \n"
+            "Para 1 after hard\n"
+            "\n"
+            "Para 2 line 1 Para 2 line 2"
+        )
+        self.assertEqual(cut(src, config=cfg), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

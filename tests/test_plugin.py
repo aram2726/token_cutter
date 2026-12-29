@@ -28,10 +28,55 @@ class TestTokenCutterPlugin(unittest.TestCase):
         self.assertEqual(plugin.process_tool_output({"a": raw}), {"a": raw})
         self.assertEqual(plugin.stats.calls, 0)
 
+    def test_default_preserves_user_system_and_assistant_messages(self) -> None:
+        plugin = TokenCutterPlugin(mode=Mode.AGGRESSIVE)
+        messages = [
+            {"role": "system", "content": "  System   prompt  \n\n  Paragraph 2  "},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "  User   markdown  \n\n  Para 2  "},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "\x1b[31m  tool   err  \x1b[0m\n\n\n  line2  ",
+                    },
+                ],
+            },
+            {"role": "assistant", "content": "  Keep   assistant   formatting  "},
+            {"role": "tool", "content": "\x1b[32m  tool   ok  \x1b[0m\n\n\n  done  "},
+        ]
+
+        compacted = plugin.process_messages(messages)
+
+        # User, system, and assistant text are never altered under the hood by default
+        self.assertEqual(compacted[0]["content"], "  System   prompt  \n\n  Paragraph 2  ")
+        self.assertEqual(compacted[1]["content"][0]["text"], "  User   markdown  \n\n  Para 2  ")
+        self.assertEqual(compacted[2]["content"], "  Keep   assistant   formatting  ")
+        # Tool outputs (both role="tool" and Anthropic tool_result blocks) ARE compacted
+        self.assertEqual(compacted[1]["content"][1]["content"], "tool err\nline2")
+        self.assertEqual(compacted[3]["content"], "tool ok\ndone")
+
+        # before_model_callback also leaves user/system untouched by default
+        llm_request = SimpleNamespace(
+            contents=[
+                SimpleNamespace(role="user", parts=[SimpleNamespace(text="  Keep   user  ")]),
+                SimpleNamespace(role="tool", parts=[SimpleNamespace(text="\x1b[33m  tool   out \x1b[0m")]),
+            ],
+            config=SimpleNamespace(system_instruction="  Keep   sys  "),
+        )
+        plugin.before_model_callback(None, llm_request)
+        self.assertEqual(llm_request.contents[0].parts[0].text, "  Keep   user  ")
+        self.assertEqual(llm_request.contents[1].parts[0].text, "tool out")
+        self.assertEqual(llm_request.config.system_instruction, "  Keep   sys  ")
+
     def test_process_messages_openai_anthropic_gemini(self) -> None:
         plugin = TokenCutterPlugin(
             prompt_config=CutConfig.for_mode(Mode.AGGRESSIVE),
             tool_output_config=CutConfig.for_tool_output(Mode.CODE_SAFE),
+            compact_user_messages=True,
+            compact_system_messages=True,
+            compact_assistant_messages=True,
         )
         messages = [
             {"role": "system", "content": "  You   are   helpful.   "},
@@ -83,6 +128,7 @@ class TestTokenCutterPlugin(unittest.TestCase):
     def test_skip_system_and_tool_messages_when_configured(self) -> None:
         plugin = TokenCutterPlugin(
             mode=Mode.AGGRESSIVE,
+            compact_user_messages=True,
             compact_system_messages=False,
             compact_tool_messages=False,
         )
@@ -120,7 +166,11 @@ class TestTokenCutterPlugin(unittest.TestCase):
         self.assertEqual(async_out, "hello from async\ndone")
 
     def test_wrap_llm_sync_and_async(self) -> None:
-        plugin = TokenCutterPlugin(mode=Mode.AGGRESSIVE)
+        plugin = TokenCutterPlugin(
+            mode=Mode.AGGRESSIVE,
+            compact_user_messages=True,
+            compact_system_messages=True,
+        )
 
         @plugin.wrap_llm
         def call_model(prompt: str, *, system: str = "") -> tuple[str, str]:
@@ -139,7 +189,11 @@ class TestTokenCutterPlugin(unittest.TestCase):
         self.assertEqual(msgs[0]["content"], "foo bar")
 
     def test_adk_style_callbacks(self) -> None:
-        plugin = TokenCutterPlugin(mode=Mode.AGGRESSIVE)
+        plugin = TokenCutterPlugin(
+            mode=Mode.AGGRESSIVE,
+            compact_user_messages=True,
+            compact_system_messages=True,
+        )
         llm_request = SimpleNamespace(
             contents=[
                 SimpleNamespace(
@@ -185,7 +239,9 @@ class TestTokenCutterPlugin(unittest.TestCase):
             def process_tool_output(self, output):
                 return output.upper() if isinstance(output, str) else output
 
-        pipeline = PluginPipeline([TokenCutterPlugin(mode=Mode.AGGRESSIVE)])
+        pipeline = PluginPipeline(
+            [TokenCutterPlugin(mode=Mode.AGGRESSIVE, compact_user_messages=True)]
+        )
         pipeline.register(UpperPlugin())
 
         self.assertEqual(pipeline.process_text("  hello   world "), "HELLO WORLD")
